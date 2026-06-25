@@ -1,4 +1,5 @@
 from ai_runtime.task import Task, TaskStatus
+from ai_runtime.fsm import transition
 from ai_runtime.graph import TaskGraph
 from ai_runtime.scheduler import Scheduler
 
@@ -6,8 +7,12 @@ from ai_runtime.scheduler import Scheduler
 def test_next_ready_picks_first_satisfied():
     g = TaskGraph()
     g.add(Task(id="A", type="requirement", status=TaskStatus.PASSED))
-    g.add(Task(id="B", type="design", depends_on=["A"]))
-    g.add(Task(id="C", type="design", depends_on=["A"]))
+    t1 = Task(id="B", type="design", depends_on=["A"])
+    t2 = Task(id="C", type="design", depends_on=["A"])
+    g.add(t1)
+    g.add(t2)
+    transition(t1, TaskStatus.READY)
+    transition(t2, TaskStatus.READY)
     s = Scheduler(g)
     t = s.next_ready()
     assert t is not None
@@ -37,13 +42,13 @@ def test_scheduler_not_done():
     assert s.is_done() is False
 
 
-def test_dispatch_moves_through_ready_dispatched_running():
+def test_dispatch_moves_through_dispatched_running():
     g = TaskGraph()
-    t = Task(id="A", type="requirement")
+    t = Task(id="A", type="requirement", status=TaskStatus.READY)
     g.add(t)
     Scheduler.dispatch(t)
     assert t.status == TaskStatus.RUNNING
-    assert t.status_history == ["ready", "dispatched", "running"]
+    assert t.status_history == ["dispatched", "running"]
 
 
 def test_mark_passed_transitions_correctly():

@@ -15,20 +15,48 @@ from ai_runtime.fix_loop import AutoFixLoop, FixLoopConvergence
 from ai_runtime.patch_engine import PatchEngine
 from ai_runtime.capability_analyzer import CapabilityAnalyzer, DevelopmentPlan
 from ai_runtime.component_registry import ComponentRegistry
+from ai_runtime.repository_index import RepositoryIndex
+from ai_runtime.artifact import TestArtifact
 
 
 PROMPTS: dict[str, str] = {
     "requirement": "You are a senior PM. Convert the feature into structured requirements: # Feature # Functional Requirements # API Design # Data Model # Edge Cases # Test Focus. Output markdown.",
     "design": "You are a senior architect. Based on requirements, generate: # Architecture # Module Breakdown # Directory Structure # Data Flow # DB Schema # Error Handling. Output markdown.",
-    "testgen": "You are a senior test engineer. Generate pytest tests: unit tests, API tests, boundary tests, exception tests. Use httpx.AsyncClient. Target 85% coverage. Output Python code.",
-    "dev": "You are a senior Python dev. Implement the feature: type annotations, logging, exception handling, unified response {\"code\":0,\"data\":...,\"message\":\"\"}. Do NOT modify test files. Output Python code.",
+    "testgen": (
+        "You are a senior test engineer. Generate pytest tests: unit tests, API tests, "
+        "boundary tests, exception tests. Use httpx.AsyncClient. Target 85% coverage.\n\n"
+        "OUTPUT FORMAT: For each file, use a code block with a file path comment:\n"
+        "```python\n# tests/test_{feature}.py\n...test code...\n```\n"
+        "Use conftest.py fixtures (client, app). Import from app.{module}.*."
+    ),
+    "dev": (
+        "You are a senior Python dev. Implement the feature: type annotations, logging, "
+        "exception handling, unified response {\"code\":0,\"data\":...,\"message\":\"\"}. "
+        "Do NOT modify test files.\n\n"
+        "OUTPUT FORMAT: For each file, use a code block with a file path comment:\n"
+        "```python\n# app/{module}/filename.py\n...complete code...\n```"
+    ),
     "review": "You are a strict code reviewer. Check: null safety, concurrency, injection, resource leaks, duplicates, circular deps, edge cases, missing tests, perf, SOLID. Output markdown with HIGH/MEDIUM/LOW per issue.",
     "docs": "You are a technical writer. Generate: README.md, API docs, deploy guide. Output markdown.",
     # Frontend tasks
     "ui-design": "You are a senior UI designer. Based on the prototype and requirements, design the frontend component tree: # Component Hierarchy # Page Layout # State Management # API Integration Points. Output markdown.",
-    "component-test": "You are a senior frontend test engineer. Generate frontend tests. Use Vitest + Testing Library. Test: rendering, user interaction, API mock, error states. Output TypeScript test code.",
-    "page-dev": "You are a senior React developer. Implement frontend pages based on the prototype. You MUST follow the DESIGN PROFILE and use the AVAILABLE COMPONENTS injected in the context — do NOT recreate Button, Card, Input, or any listed component. Only create NEW components for business-specific UI. Wrap every page in PageShell. Output TypeScript/JSX code.",
-    "e2e-test": "You are a QA engineer. Generate Playwright E2E tests. Test: full user flow, API integration, error handling. Output TypeScript test code.",
+    "component-test": (
+        "You are a senior frontend test engineer. Generate frontend tests. "
+        "Use Vitest + Testing Library. Test: rendering, user interaction, API mock, error states.\n\n"
+        "OUTPUT FORMAT: ```typescript\n# frontend/src/__tests__/Component.test.tsx\n...test code...\n```"
+    ),
+    "page-dev": (
+        "You are a senior React developer. Implement frontend pages based on the prototype. "
+        "You MUST follow the DESIGN PROFILE and use the AVAILABLE COMPONENTS injected in the "
+        "context — do NOT recreate Button, Card, Input, or any listed component. Only create "
+        "NEW components for business-specific UI. Wrap every page in PageShell.\n\n"
+        "OUTPUT FORMAT: ```tsx\n# frontend/src/pages/PageName.tsx\n...complete code...\n```"
+    ),
+    "e2e-test": (
+        "You are a QA engineer. Generate Playwright E2E tests. "
+        "Test: full user flow, API integration, error handling.\n\n"
+        "OUTPUT FORMAT: ```typescript\n# tests/e2e/feature.spec.ts\n...test code...\n```"
+    ),
 }
 
 
@@ -43,7 +71,14 @@ class AIRuntime:
         self.scheduler = Scheduler(self.graph)
         self.snapshots = SnapshotManager(workspace)
         pd = profiles_dir or str(Path(__file__).parent.parent / "profiles")
-        self.context_builder = ContextBuilder(workspace, profiles_dir=pd)
+
+        # P0: RepositoryIndex — scan existing codebase so Agents see real symbols
+        self.repo_index = RepositoryIndex()
+        self.repo_index.scan(str(self.workspace))
+
+        self.context_builder = ContextBuilder(
+            workspace, profiles_dir=pd, repo_index=self.repo_index,
+        )
         self.adapter = AgentAdapter(deepseek_api_key=deepseek_api_key)
         self.executor = ExecutionRunner(workspace)
         self.patcher = PatchEngine(workspace)
@@ -53,6 +88,9 @@ class AIRuntime:
         self.registry = ComponentRegistry(pd)
         self._plan: DevelopmentPlan | None = None
         self._profile = profile
+
+        # P0: TEST → DEV artifact passthrough (module → TestArtifact)
+        self._test_artifacts: dict[str, TestArtifact] = {}
 
         for task in self.store.load_graph():
             self.graph.add(task)
@@ -143,13 +181,34 @@ class AIRuntime:
         return "timeout"
 
     async def _execute_task(self, task: Task) -> AgentResult:
+        # P0: TEST → DEV artifact passthrough
+        test_summary = ""
+        if task.type == "dev" and task.module in self._test_artifacts:
+            test_summary = self._test_artifacts[task.module].to_summary()
+
         context = self.context_builder.build(
             task_type=task.type, module=task.module,
             failures=[task.failure_reason] if task.failure_reason else None,
             profile=self._profile,
+            test_summary=test_summary,
         )
         prompt = PROMPTS.get(task.type, PROMPTS["dev"])
-        return await self.adapter.run(task.type, prompt, context, str(self.workspace))
+        result = await self.adapter.run(task.type, prompt, context, str(self.workspace))
+
+        # Store output for downstream tasks and artifact extraction
+        task.outputs.append(result.output)
+
+        # P0: After TEST passes, extract artifact for DEV
+        if task.type == "testgen" and result.success:
+            artifact = TestArtifact.from_agent_output(result.output, task.module)
+            if artifact.test_functions or artifact.api_contracts:
+                self._test_artifacts[task.module] = artifact
+
+        # P0: After DEV passes, rescan index so subsequent tasks see new code
+        if task.type == "dev" and result.success:
+            self.repo_index.scan(str(self.workspace))
+
+        return result
 
     async def _handle_failure(self, task: Task, result: AgentResult) -> None:
         self.scheduler.mark_failed(task, result.output[:500])

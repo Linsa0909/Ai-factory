@@ -4,6 +4,7 @@ import tempfile
 from pathlib import Path
 
 from ai_runtime.context import ContextBuilder
+from ai_runtime.repository_index import RepositoryIndex
 
 
 def test_build_reads_requirement_and_design():
@@ -18,11 +19,11 @@ def test_build_reads_requirement_and_design():
         assert "Design" in ctx
 
 
-def test_truncation_at_500_words():
-    """Documents longer than 500 words are truncated with a marker."""
+def test_truncation_at_800_words():
+    """Documents longer than 800 words are truncated with a marker."""
     with tempfile.TemporaryDirectory() as d:
         Path(d, "docs").mkdir()
-        Path(d, "docs", "requirement.md").write_text("word " * 600)
+        Path(d, "docs", "requirement.md").write_text("word " * 900)
         builder = ContextBuilder(d)
         ctx = builder.build("codegen")
         assert "[...truncated]" in ctx
@@ -68,3 +69,111 @@ def test_read_error_handled_gracefully():
         builder = ContextBuilder(d)
         ctx = builder.build("codegen")
         assert ctx == ""
+
+
+# ── P0: Test Artifact (Layer 3) ─────────────────────────────────
+
+
+def test_test_summary_injected():
+    """Test summary text appears in context when provided."""
+    with tempfile.TemporaryDirectory() as d:
+        Path(d, "docs").mkdir()
+        Path(d, "docs", "requirement.md").write_text("Req content.")
+        builder = ContextBuilder(d)
+        ctx = builder.build("dev", module="user", test_summary="## Tests\n- test_foo")
+        assert "Tests" in ctx
+        assert "test_foo" in ctx
+
+
+def test_test_summary_omitted_when_empty():
+    """Empty test_summary adds nothing to context."""
+    with tempfile.TemporaryDirectory() as d:
+        Path(d, "docs").mkdir()
+        Path(d, "docs", "requirement.md").write_text("Req content.")
+        builder = ContextBuilder(d)
+        ctx = builder.build("dev", module="user", test_summary="")
+        assert "Tests That Will Run" not in ctx
+
+
+# ── P0: Workspace Context (Layer 4) ─────────────────────────────
+
+
+def test_workspace_context_from_repo_index():
+    """When repo_index is provided, workspace context appears in output."""
+    with tempfile.TemporaryDirectory() as d:
+        Path(d, "docs").mkdir()
+        Path(d, "docs", "requirement.md").write_text("Req content.")
+
+        # Create backend code so repo_index has symbols
+        backend = Path(d, "backend", "app", "user")
+        backend.mkdir(parents=True)
+        (backend / "models.py").write_text("class User(BaseModel): pass\n")
+
+        repo_index = RepositoryIndex()
+        repo_index.scan(d)
+
+        builder = ContextBuilder(d, repo_index=repo_index)
+        ctx = builder.build("dev", module="user")
+
+        assert "Workspace Context" in ctx
+        assert "Project Structure" in ctx
+        assert "Symbols in user/" in ctx
+        assert "class User" in ctx
+
+
+def test_no_workspace_context_without_repo_index():
+    """Without repo_index, no workspace context is injected (backward compat)."""
+    with tempfile.TemporaryDirectory() as d:
+        Path(d, "docs").mkdir()
+        Path(d, "docs", "requirement.md").write_text("Req content.")
+        builder = ContextBuilder(d)
+        ctx = builder.build("dev", module="user")
+        assert "Workspace Context" not in ctx
+
+
+def test_no_workspace_context_without_module():
+    """Even with repo_index, no module means no workspace context."""
+    with tempfile.TemporaryDirectory() as d:
+        Path(d, "docs").mkdir()
+        Path(d, "docs", "requirement.md").write_text("Req content.")
+
+        backend = Path(d, "backend", "app", "user")
+        backend.mkdir(parents=True)
+        (backend / "models.py").write_text("class User: pass\n")
+
+        repo_index = RepositoryIndex()
+        repo_index.scan(d)
+
+        builder = ContextBuilder(d, repo_index=repo_index)
+        ctx = builder.build("dev")
+        assert "Workspace Context" not in ctx
+
+
+# ── P0: Combined layers ─────────────────────────────────────────
+
+
+def test_all_four_layers():
+    """DEV task gets Requirement + Design + Test Artifact + Workspace Context."""
+    with tempfile.TemporaryDirectory() as d:
+        Path(d, "docs").mkdir()
+        Path(d, "docs", "requirement.md").write_text("Requirement text.")
+        Path(d, "docs", "design.md").write_text("Design text.")
+
+        backend = Path(d, "backend", "app", "user")
+        backend.mkdir(parents=True)
+        (backend / "models.py").write_text("class User: pass\n")
+
+        repo_index = RepositoryIndex()
+        repo_index.scan(d)
+
+        builder = ContextBuilder(d, repo_index=repo_index)
+        ctx = builder.build(
+            "dev", module="user",
+            test_summary="## Tests That Will Run\n\n- test_create",
+        )
+
+        assert "Requirement" in ctx
+        assert "Design" in ctx
+        assert "Tests That Will Run" in ctx
+        assert "Workspace Context" in ctx
+        assert "class User" in ctx

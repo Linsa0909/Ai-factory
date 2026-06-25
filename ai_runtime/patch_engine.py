@@ -12,6 +12,9 @@ class AppliedPatch(NamedTuple):
     lines_removed: int
 
 
+_CODE_EXTS = (".py", ".ts", ".tsx", ".js", ".css", ".jsx")
+
+
 class PatchApplyError(Exception):
     def __init__(self, msg: str, partial: list[AppliedPatch] | None = None) -> None:
         super().__init__(msg)
@@ -112,8 +115,10 @@ class PatchEngine:
         for m in pattern_a.finditer(ai_output):
             file_path = m.group(1).strip()
             content = m.group(2).strip()
-            # Include .py files or absolute paths (absolute paths need security check)
-            if content and (file_path.startswith("/") or file_path.endswith(".py")):
+            if content and (
+                file_path.startswith("/")
+                or any(file_path.endswith(ext) for ext in _CODE_EXTS)
+            ):
                 patches.append((file_path, content))
 
         # Format B: ## File: path/to/file.py\n```python\n...code...\n```
@@ -124,8 +129,25 @@ class PatchEngine:
         for m in pattern_b.finditer(ai_output):
             file_path = m.group(1).strip()
             content = m.group(2).strip()
-            # Include .py files or absolute paths (absolute paths need security check)
-            if content and (file_path.startswith("/") or file_path.endswith(".py")):
+            if content and (
+                file_path.startswith("/")
+                or any(file_path.endswith(ext) for ext in _CODE_EXTS)
+            ):
+                patches.append((file_path, content))
+
+        # Format C: ```python\n# path/to/file.py\n...code...\n```
+        # Common in DeepSeek output — uses a comment as a file marker.
+        pattern_c = re.compile(
+            r"```(?:python|python3|typescript|tsx|ts)?\s*\n\s*#\s*([^\s\n]+\.[^\s\n]+)\s*\n(.*?)```",
+            re.DOTALL,
+        )
+        for m in pattern_c.finditer(ai_output):
+            file_path = m.group(1).strip()
+            content = m.group(2).strip()
+            if content and (
+                file_path.startswith("/")
+                or any(file_path.endswith(ext) for ext in _CODE_EXTS)
+            ):
                 patches.append((file_path, content))
 
         return patches
