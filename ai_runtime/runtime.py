@@ -1,5 +1,6 @@
 """AIRuntime: Facade that wires all components. NO business logic."""
 
+import re
 from pathlib import Path
 
 from ai_runtime.task import Task, TaskStatus
@@ -24,6 +25,9 @@ from ai_runtime.scope import validate_patch_scope
 CODE_PRODUCING_TASKS = {
     "testgen", "dev", "component-test", "page-dev", "e2e-test", "docs",
 }
+
+CONTEXT_PRODUCING_TASKS = {"requirement", "design", "ui-design"}
+CONTEXT_ARTIFACT_ORDER = ("requirement", "design", "ui-design")
 
 DEFAULT_FORBIDDEN_PATTERNS = [
     ".git/*",
@@ -126,9 +130,13 @@ class AIRuntime:
         # P0: TEST → DEV artifact passthrough (module → TestArtifact)
         self._test_artifacts: dict[str, TestArtifact] = {}
         self._read_code_reports: dict[str, str] = {}
+        self._submitted_requirements: dict[str, str] = {}
+        self._context_artifacts: dict[str, dict[str, str]] = {}
+        self._load_context_artifacts_from_disk()
 
         for task in self.store.load_graph():
             self.graph.add(task)
+            self._hydrate_context_artifacts_from_task(task)
 
     def analyze(self, requirement_path: str, requirement_text: str) -> DevelopmentPlan:
         """Analyze requirement and return development plan."""
@@ -165,6 +173,17 @@ class AIRuntime:
     async def submit(self, feature: str, requirement_path: str = "", requirement_text: str = "") -> str:
         # Analyze requirement type
         plan = self.analyze(requirement_path, requirement_text)
+        submitted_requirement = self._submitted_requirement_from_inputs(
+            requirement_path=requirement_path,
+            requirement_text=requirement_text,
+        )
+        if submitted_requirement:
+            self._submitted_requirements[feature] = submitted_requirement
+            self._write_context_artifact(
+                module=feature,
+                artifact_name="submitted-requirement",
+                content=submitted_requirement,
+            )
 
         # On FULLSTACK: deploy profile components to workspace
         if plan.need_frontend and self._profile:
@@ -250,11 +269,15 @@ class AIRuntime:
         if task.type == "dev" and task.module in self._test_artifacts:
             test_summary = self._test_artifacts[task.module].to_summary()
         read_code_report = self._read_code_reports.get(task.module, "")
+        submitted_requirement = self._submitted_requirements.get(task.module, "")
+        upstream_agent_context = self._upstream_agent_context_for_task(task)
 
         context = self.context_builder.build(
             task_type=task.type, module=task.module,
             failures=[task.failure_reason] if task.failure_reason else None,
             profile=self._profile,
+            submitted_requirement=submitted_requirement,
+            upstream_agent_context=upstream_agent_context,
             test_summary=test_summary,
             read_code_report=read_code_report,
         )
@@ -267,14 +290,25 @@ class AIRuntime:
         # Store output for downstream tasks and artifact extraction
         task.outputs.append(agent_result.output)
 
+        if task.type in CONTEXT_PRODUCING_TASKS and agent_result.success:
+            self._record_context_artifact(task, agent_result.output)
+
         # P0: After TEST passes, extract artifact for DEV
         if task.type == "testgen" and agent_result.success:
-            artifact = TestArtifact.from_agent_output(agent_result.output, task.module)
-            if artifact.test_functions or artifact.api_contracts:
+            artifact = (
+                TestArtifact.from_workspace_files(
+                    self.workspace,
+                    agent_result.files_changed,
+                )
+                if agent_result.files_changed
+                else TestArtifact.from_agent_output(agent_result.output, task.module)
+            )
+            if artifact.to_summary():
                 self._test_artifacts[task.module] = artifact
 
         if task.type == "read-code" and agent_result.success:
             self._read_code_reports[task.module] = agent_result.output
+            self._write_context_artifact(task.module, "read-code", agent_result.output)
 
         # P0: After DEV passes, rescan index so subsequent tasks see new code
         if task.type == "dev" and agent_result.success:
@@ -346,6 +380,104 @@ class AIRuntime:
             self.scheduler.mark_human_required(task, result.output[:500])
             await self.event_bus.emit(Event(type=EventType.TASK_HUMAN_REQUIRED, task_id=task.id))
 
+    def _submitted_requirement_from_inputs(
+        self,
+        requirement_path: str,
+        requirement_text: str,
+    ) -> str:
+        if requirement_text.strip():
+            return requirement_text.strip()
+        if not requirement_path:
+            return ""
+
+        path = Path(requirement_path)
+        if not path.is_absolute():
+            path = self.workspace / path
+        try:
+            return path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            return ""
+
+    def _load_context_artifacts_from_disk(self) -> None:
+        root = self.workspace / ".ai-factory" / "artifacts" / "context"
+        if not root.exists():
+            return
+        for module_dir in root.iterdir():
+            if not module_dir.is_dir():
+                continue
+            module = module_dir.name
+            for artifact_file in module_dir.glob("*.md"):
+                try:
+                    content = artifact_file.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    continue
+                artifact_name = artifact_file.stem
+                if artifact_name == "submitted-requirement":
+                    self._submitted_requirements[module] = content
+                    continue
+                self._context_artifacts.setdefault(module, {})[artifact_name] = content
+
+    def _hydrate_context_artifacts_from_task(self, task: Task) -> None:
+        if not task.outputs:
+            return
+        latest_output = task.outputs[-1]
+        if task.type in CONTEXT_PRODUCING_TASKS:
+            self._context_artifacts.setdefault(task.module, {})[task.type] = latest_output
+        if task.type == "read-code":
+            self._read_code_reports[task.module] = latest_output
+
+    def _record_context_artifact(self, task: Task, output: str) -> None:
+        self._context_artifacts.setdefault(task.module, {})[task.type] = output
+        self._write_context_artifact(task.module, task.type, output)
+
+    def _write_context_artifact(
+        self,
+        module: str,
+        artifact_name: str,
+        content: str,
+    ) -> None:
+        artifact_dir = (
+            self.workspace
+            / ".ai-factory"
+            / "artifacts"
+            / "context"
+            / _safe_artifact_key(module)
+        )
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+        (artifact_dir / f"{artifact_name}.md").write_text(content, encoding="utf-8")
+
+    def _upstream_agent_context_for_task(self, task: Task) -> str:
+        module_artifacts = self._context_artifacts.get(task.module, {})
+        if not module_artifacts:
+            return ""
+
+        allowed = {
+            "requirement": (),
+            "design": ("requirement",),
+            "read-code": ("requirement", "design"),
+            "testgen": ("requirement", "design", "ui-design"),
+            "dev": ("requirement", "design", "ui-design"),
+            "verify": ("requirement", "design", "ui-design"),
+            "review": ("requirement", "design", "ui-design"),
+            "ui-design": ("requirement", "design"),
+            "component-test": ("requirement", "design", "ui-design"),
+            "page-dev": ("requirement", "design", "ui-design"),
+            "e2e-test": ("requirement", "design", "ui-design"),
+        }.get(task.type, CONTEXT_ARTIFACT_ORDER)
+
+        sections: list[str] = []
+        for artifact_name in allowed:
+            output = module_artifacts.get(artifact_name)
+            if not output:
+                continue
+            sections.append(
+                f"### {artifact_name}\n\n{_truncate_words(output, max_words=1200)}"
+            )
+
+        if not sections:
+            return ""
+        return "## Upstream Agent Artifacts\n\n" + "\n\n".join(sections)
+
     def status(self) -> dict:
         tasks = self.graph.all_tasks()
         counts: dict[str, int] = {}
@@ -373,6 +505,18 @@ class AIRuntime:
         if fe_tasks:
             result["frontend"] = {"total": len(fe_tasks), "passed": fe_passed}
         return result
+
+
+def _safe_artifact_key(module: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", module.strip()).strip("-")
+    return slug or "global"
+
+
+def _truncate_words(text: str, max_words: int) -> str:
+    words = text.split()
+    if len(words) <= max_words:
+        return text
+    return " ".join(words[:max_words]) + "\n\n[...truncated]"
 
 
 def _allowed_patterns_for_task(task_type: str, module: str = "") -> list[str]:

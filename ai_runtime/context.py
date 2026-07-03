@@ -1,9 +1,10 @@
 """Context builder — 4-layer context for AI agent tasks.
 
 Layer 1: Requirement (docs/requirement.md)
-Layer 2: Design (docs/design.md)
-Layer 3: Test Artifact (test_summary — TEST → DEV passthrough)
-Layer 4: Workspace Context (RepositoryIndex — symbols, tree, nearby modules)
+Layer 2: Agent Artifacts (REQ/DESIGN outputs from previous tasks)
+Layer 3: Design (docs/design.md)
+Layer 4: Test Artifact (test_summary — TEST → DEV passthrough)
+Layer 5: Workspace Context (RepositoryIndex — symbols, tree, nearby modules)
 
 For frontend tasks, Profile + Available Components are injected at the TOP
 of the prompt to enforce design consistency and component reuse.
@@ -51,6 +52,8 @@ class ContextBuilder:
         module: str = "",
         failures: list[str] | None = None,
         profile: str = "",
+        submitted_requirement: str = "",
+        upstream_agent_context: str = "",
         test_summary: str = "",
         read_code_report: str = "",
     ) -> str:
@@ -59,17 +62,21 @@ class ContextBuilder:
         Layers are assembled in priority order:
 
         0. Profile Context (frontend only — design rules + MUST/FORBIDDEN)
-        1. Requirement (docs/requirement.md, truncated)
-        2. Design (docs/design.md, truncated)
-        3. Test Artifact (test_summary — API contracts the DEV must satisfy)
-        4. Workspace Context (RepositoryIndex — project structure + symbols)
-        5. Recent Failures (for fix/retry context)
+        1. Submitted Requirement (runtime submit text, if provided)
+        2. Requirement (docs/requirement.md, truncated)
+        3. Design (docs/design.md, truncated)
+        4. Upstream Agent Artifacts (REQ/DESIGN/UI-DESIGN outputs)
+        5. Test Artifact (test_summary — tests the DEV must satisfy)
+        6. Workspace Context (RepositoryIndex — project structure + symbols)
+        7. Recent Failures (for fix/retry context)
 
         Parameters:
             task_type: Task type string (e.g. "dev", "testgen", "page-dev").
             module: App module name for scoped context (e.g. "user").
             failures: Recent failure messages for retry context.
             profile: Design profile name for frontend tasks.
+            submitted_requirement: Requirement text passed to runtime.submit().
+            upstream_agent_context: Previous agent outputs selected by AIRuntime.
             test_summary: Pre-formatted test artifact summary (TEST→DEV).
             read_code_report: Pre-formatted project analysis from read-code.
         """
@@ -89,25 +96,33 @@ class ContextBuilder:
             if components_ctx:
                 parts.append(components_ctx)
 
-        # ── Layer 1: Requirement ─────────────────────────────────
+        # ── Layer 1: Submitted Requirement ───────────────────────
+        if submitted_requirement:
+            parts.append(f"## Submitted Requirement\n\n{submitted_requirement}")
+
+        # ── Layer 2: Requirement ─────────────────────────────────
         req = self._read_doc(("docs/requirement.md", "requirement.md"), max_words=800)
         if req:
             parts.append(f"## Requirement\n\n{req}")
 
-        # ── Layer 2: Design ──────────────────────────────────────
+        # ── Layer 3: Design ──────────────────────────────────────
         design = self._read_doc(("docs/design.md", "design/design.md"), max_words=800)
         if design:
             parts.append(f"## Design\n\n{design}")
 
-        # ── Layer 3: Read-Code report ────────────────────────────
+        # ── Layer 4: Upstream Agent Artifacts ────────────────────
+        if upstream_agent_context:
+            parts.append(upstream_agent_context)
+
+        # ── Layer 5: Read-Code report ────────────────────────────
         if read_code_report:
             parts.append(read_code_report)
 
-        # ── Layer 4: Test Artifact (TEST → DEV passthrough) ─────
+        # ── Layer 6: Test Artifact (TEST → DEV passthrough) ─────
         if test_summary:
             parts.append(test_summary)
 
-        # ── Layer 5: Workspace Context (RepositoryIndex) ─────────
+        # ── Layer 7: Workspace Context (RepositoryIndex) ─────────
         if self._repo_index is not None and module:
             ws_ctx = self._build_workspace_context(module, query_text=req)
             if ws_ctx:

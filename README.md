@@ -112,7 +112,17 @@ read-code
 review
 ```
 
-这些任务默认只作为 Markdown 输出和上下文传递。
+这些任务不会写入目标项目源码，但 `requirement/design/read-code/ui-design` 会写入上下文 artifact：
+
+```text
+.ai-factory/artifacts/context/<module>/submitted-requirement.md
+.ai-factory/artifacts/context/<module>/requirement.md
+.ai-factory/artifacts/context/<module>/design.md
+.ai-factory/artifacts/context/<module>/read-code.md
+.ai-factory/artifacts/context/<module>/ui-design.md
+```
+
+后续 agent 会读取这些 artifact 形成 `Upstream Agent Artifacts` 上下文块。这样 REQ agent 的结构化需求能被 DESIGN 看到，DESIGN 的架构输出能被 READ/TEST/DEV 看到，重启后也能从 `.ai-factory` 恢复关键上下文。
 
 支持的代码块格式：
 
@@ -455,23 +465,27 @@ design/design.md
 协作规则由 DAG 和上下文传递保证：
 
 1. `requirement` 将自然语言需求变成结构化需求。
-2. `design` 基于需求给出架构和模块拆分。
-3. `read-code` 基于真实仓库索引检查设计和代码是否一致。
-4. `testgen` 同时看到需求、设计、read-code 报告和代码索引，生成更贴近真实项目的测试。
-5. `dev` 会拿到 `TestArtifact`，知道哪些测试、API 合约必须通过。
-6. `PatchEngine` 自动把 `testgen/dev/page-dev` 等任务输出的代码块落盘。
-7. `verify` 不问模型，直接跑本地验证命令。
-8. `fix_loop` 只在 verify 失败时运行，且受 scope 和 convergence 约束；修复输出也必须是可落盘 patch。
-9. `review` 在本地验证通过后做最终质量审查。
+2. Runtime 把 REQ 输出写入 `.ai-factory/artifacts/context/<module>/requirement.md`，并注入 DESIGN 上下文。
+3. `design` 基于提交需求、磁盘需求文档、REQ 产物给出架构和模块拆分；输出同样写入 context artifact。
+4. `read-code` 基于真实仓库索引检查设计和代码是否一致。
+5. `testgen` 同时看到需求、设计、read-code 报告和代码索引，生成更贴近真实项目的测试，并把测试文件写入磁盘。
+6. Runtime 从实际落盘的测试文件反扫 `TestArtifact`，包括测试路径、测试函数、API 合约和测试文件内容片段。
+7. `dev` 会拿到真实测试文件内容，不再只靠测试函数名反推断言。
+8. `PatchEngine` 自动把 `testgen/dev/page-dev` 等任务输出的代码块落盘。
+9. `verify` 不问模型，直接跑本地验证命令。
+10. `fix_loop` 只在 verify 失败时运行，且受 scope 和 convergence 约束；修复输出也必须是可落盘 patch。
+11. `review` 在本地验证通过后做最终质量审查。
 
 上下文层级：
 
 ```text
 Profile context               # 仅前端任务
+Submitted Requirement         # runtime.submit(requirement_text=...)
 Requirement
 Design
+Upstream Agent Artifacts      # REQ/DESIGN/UI-DESIGN agent 输出
 Read-Code report
-TestArtifact
+TestArtifact                  # 从实际落盘测试文件反扫
 Workspace Context
 Recent Failures
 ```
@@ -479,7 +493,9 @@ Recent Failures
 这种协作方式的好处：
 
 - agent 不再只靠 prompt 猜文件名、符号和构建入口
+- 上游 agent 产物不再只停留在 task JSON；关键 Markdown artifact 会落到 `.ai-factory/artifacts/context`
 - agent 不能只输出解释文字冒充实现；生成型任务必须返回可应用文件 patch
+- DEV 看到的是真实测试文件内容，不只是测试函数名列表
 - 测试先约束开发，开发后必须跑本地验证
 - 本地验证失败不能被 agent 文本回答覆盖
 - 自动修复有最大重试和收敛停止条件
@@ -578,6 +594,8 @@ Executor 自测会真实启动子进程。为了避免递归，`ExecutionRunner.
 - RepositoryIndex 让 agent 基于真实代码生成
 - read-code 让实现前先做代码审查
 - PatchEngine 让生成代码必须真正写入工作区，不能停留在文本回答
+- Context artifact 让 REQ/DESIGN/UI-DESIGN 产物进入下游上下文，避免 agent 链路信息断层
+- TestArtifact 从磁盘测试文件反扫，让 verify 面对的是本轮生成的测试和实现
 - verify 本地执行，避免模型自评
 - C++/CMake 门禁能发现缺测试、缺文件、占位测试、ctest 未注册
 - FixLoop 有停止条件，避免无限修复
@@ -586,5 +604,5 @@ Executor 自测会真实启动子进程。为了避免递归，`ExecutionRunner.
 ## 当前限制
 
 - 还没有正式 CLI，当前以 Python API 使用。
-- `read-code` 报告当前保存在 task output 和运行时内存映射中，还没有单独落为 `read-code.md`。
+- `read-code` 报告会落为 `.ai-factory/artifacts/context/<module>/read-code.md`，但还没有独立的用户级报告命令。
 - 前端 verify 当前复用 `verify` 类型，后续可拆出更细的 frontend verification runner。

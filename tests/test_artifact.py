@@ -11,7 +11,11 @@ from ai_runtime.artifact import TestArtifact
 
 def test_to_summary_with_data():
     artifact = TestArtifact(
+        test_files=["tests/test_user.py"],
         test_functions=["test_create_user", "test_get_user", "test_delete_user"],
+        test_contents={
+            "tests/test_user.py": "async def test_create_user(client):\n    assert response.status_code == 201\n",
+        },
         api_contracts=[
             {"method": "POST", "path": "/users"},
             {"method": "GET", "path": "/users"},
@@ -21,6 +25,7 @@ def test_to_summary_with_data():
     summary = artifact.to_summary()
 
     assert "Tests That Will Run" in summary
+    assert "tests/test_user.py" in summary
     assert "test_create_user" in summary
     assert "test_get_user" in summary
     assert "test_delete_user" in summary
@@ -28,6 +33,7 @@ def test_to_summary_with_data():
     assert "POST /users" in summary
     assert "GET /users" in summary
     assert "DELETE /users/{id}" in summary
+    assert "response.status_code == 201" in summary
 
 
 def test_to_summary_empty():
@@ -141,6 +147,27 @@ async def test_list_users(client):
         assert "test_create_user" in artifact.test_functions
         assert "test_list_users" in artifact.test_functions
         assert len(artifact.test_files) >= 1
+        assert "tests/test_api.py" in artifact.test_contents
+        assert "assert resp.status_code == 201" in artifact.test_contents["tests/test_api.py"]
+
+
+def test_from_workspace_files_extracts_cpp_gtest():
+    with tempfile.TemporaryDirectory() as d:
+        test_file = Path(d, "tests", "test_widget.cpp")
+        test_file.parent.mkdir()
+        test_file.write_text("""
+#include <gtest/gtest.h>
+
+TEST(WidgetTest, CreatesWidget) {
+    EXPECT_EQ(create_widget().id, 1);
+}
+""")
+
+        artifact = TestArtifact.from_workspace_files(d, ["tests/test_widget.cpp"])
+
+        assert artifact.test_files == ["tests/test_widget.cpp"]
+        assert "WidgetTest.CreatesWidget" in artifact.test_functions
+        assert "EXPECT_EQ(create_widget().id, 1)" in artifact.test_contents["tests/test_widget.cpp"]
 
 
 def test_from_test_files_empty_dir():

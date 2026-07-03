@@ -20,6 +20,7 @@ class TestArtifact:
     Attributes:
         test_files: Relative paths to generated test files.
         test_functions: Names of test functions (e.g. test_create_user).
+        test_contents: Generated test file contents keyed by relative path.
         api_contracts: API endpoints under test [{method, path}, ...].
     """
 
@@ -28,15 +29,21 @@ class TestArtifact:
 
     test_files: list[str] = field(default_factory=list)
     test_functions: list[str] = field(default_factory=list)
+    test_contents: dict[str, str] = field(default_factory=dict)
     api_contracts: list[dict] = field(default_factory=list)
 
-    def to_summary(self) -> str:
+    def to_summary(self, max_chars_per_file: int = 4000) -> str:
         """Generate compact context text for the DEV task.
 
         The output is injected as Layer 3 of the ContextBuilder pipeline,
         between Design and Workspace Context.
         """
-        if not self.test_functions and not self.api_contracts:
+        if (
+            not self.test_files
+            and not self.test_functions
+            and not self.test_contents
+            and not self.api_contracts
+        ):
             return ""
 
         lines: list[str] = [
@@ -46,6 +53,12 @@ class TestArtifact:
             "Make sure your implementation satisfies every contract below.",
             "",
         ]
+
+        if self.test_files:
+            lines.append("### Test Files")
+            for path in self.test_files:
+                lines.append(f"- `{path}`")
+            lines.append("")
 
         if self.test_functions:
             lines.append("### Test Functions")
@@ -59,6 +72,18 @@ class TestArtifact:
                 method = c.get("method", "GET")
                 path = c.get("path", "/")
                 lines.append(f"- `{method} {path}`")
+
+        if self.test_contents:
+            lines.append("")
+            lines.append("### Test File Contents")
+            for path, content in self.test_contents.items():
+                snippet = content
+                if len(snippet) > max_chars_per_file:
+                    snippet = snippet[:max_chars_per_file].rstrip() + "\n# [...truncated]"
+                lines.append(f"#### `{path}`")
+                lines.append(f"```{_language_for_path(path)}")
+                lines.append(snippet.rstrip())
+                lines.append("```")
 
         return "\n".join(lines)
 
@@ -86,6 +111,11 @@ class TestArtifact:
         for m in test_func_re.finditer(agent_output):
             artifact.test_functions.append(m.group(1))
 
+        for file_path, content in _extract_fenced_files(agent_output).items():
+            if _looks_like_test_file(file_path):
+                artifact.test_files.append(file_path)
+                artifact.test_contents[file_path] = content
+
         seen: set[tuple[str, str]] = set()
         for regex in (api_re, router_re):
             for m in regex.finditer(agent_output):
@@ -110,7 +140,23 @@ class TestArtifact:
         if not td.exists():
             return artifact
 
+        workspace = td.parent if td.name in {"tests", "__tests__"} else td
+        return cls.from_workspace_files(workspace, [str(p.relative_to(workspace)) for p in _iter_test_files(td)])
+
+    @classmethod
+    def from_workspace_files(
+        cls,
+        workspace: str | Path,
+        relative_paths: list[str],
+    ) -> "TestArtifact":
+        """Parse selected test files already written inside a workspace."""
+        root = Path(workspace)
+        artifact = cls()
         test_func_re = re.compile(r"(?:async\s+)?def\s+(test_\w+)")
+        js_test_re = re.compile(r"\b(?:test|it)\s*\(\s*['\"]([^'\"]+)['\"]")
+        gtest_re = re.compile(
+            r"\bTEST(?:_F|_P)?\s*\(\s*([A-Za-z_]\w*)\s*,\s*([A-Za-z_]\w*)\s*\)"
+        )
         api_re = re.compile(
             r"(?:client|self\.client)\.(get|post|put|delete|patch)\s*\(\s*['\"]"
             r"([^'\"]+)['\"]"
@@ -120,25 +166,75 @@ class TestArtifact:
             r"([^'\"]+)['\"]"
         )
 
-        for test_file in sorted(td.rglob("test_*.py")):
-            rel = str(test_file.relative_to(td.parent) if td.parent != td else test_file)
+        seen_contracts: set[tuple[str, str]] = set()
+        for rel in sorted(dict.fromkeys(relative_paths)):
+            if not _looks_like_test_file(rel):
+                continue
+            test_file = root / rel
+            if not test_file.exists() or not test_file.is_file():
+                continue
             artifact.test_files.append(rel)
             try:
                 content = test_file.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
                 continue
+            artifact.test_contents[rel] = content
 
             for m in test_func_re.finditer(content):
                 artifact.test_functions.append(m.group(1))
+            for m in js_test_re.finditer(content):
+                artifact.test_functions.append(m.group(1))
+            for m in gtest_re.finditer(content):
+                artifact.test_functions.append(f"{m.group(1)}.{m.group(2)}")
 
-            seen: set[tuple[str, str]] = set()
             for regex in (api_re, router_re):
                 for m in regex.finditer(content):
                     pair = (m.group(1).upper(), m.group(2))
-                    if pair not in seen:
-                        seen.add(pair)
+                    if pair not in seen_contracts:
+                        seen_contracts.add(pair)
                         artifact.api_contracts.append(
                             {"method": pair[0], "path": pair[1]}
                         )
 
         return artifact
+
+
+def _iter_test_files(root: Path) -> list[Path]:
+    files: list[Path] = []
+    for pattern in ("test_*.py", "test_*.cpp", "test_*.cc", "*.test.ts", "*.test.tsx", "*.spec.ts", "*.spec.tsx"):
+        files.extend(root.rglob(pattern))
+    return sorted(set(files))
+
+
+def _looks_like_test_file(path: str) -> bool:
+    normalized = path.replace("\\", "/")
+    name = Path(normalized).name
+    return (
+        "/tests/" in f"/{normalized}"
+        or "/__tests__/" in f"/{normalized}"
+        or name.startswith("test_")
+        or ".test." in name
+        or ".spec." in name
+    )
+
+
+def _language_for_path(path: str) -> str:
+    suffix = Path(path).suffix
+    return {
+        ".py": "python",
+        ".cpp": "cpp",
+        ".cc": "cpp",
+        ".cxx": "cpp",
+        ".ts": "typescript",
+        ".tsx": "tsx",
+        ".js": "javascript",
+        ".jsx": "jsx",
+    }.get(suffix, "")
+
+
+def _extract_fenced_files(agent_output: str) -> dict[str, str]:
+    files: dict[str, str] = {}
+    pattern = re.compile(r"```[A-Za-z0-9_+.#-]+:([^\s\n]+)\s*\n(.*?)```", re.DOTALL)
+    for m in pattern.finditer(agent_output):
+        files[m.group(1).strip()] = m.group(2).strip()
+    return files
