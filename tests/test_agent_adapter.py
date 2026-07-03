@@ -10,6 +10,7 @@ async def test_route_returns_claude_for_design():
     assert adapter.route("design") == "claude"
     assert adapter.route("review") == "claude"
     assert adapter.route("requirement") == "claude"
+    assert adapter.route("read-code") == "claude"
 
 
 async def test_route_returns_deepseek_for_codegen():

@@ -70,6 +70,89 @@ def test_scan_no_backend_dir():
         assert len(index) == 0
 
 
+def test_scan_cpp_headers_sources_and_cmake_refs():
+    with tempfile.TemporaryDirectory() as d:
+        include = Path(d, "include", "platform_io")
+        include.mkdir(parents=True)
+        (include / "io_utils.h").write_text("""
+#pragma once
+#include <cstddef>
+namespace platform_io {
+class TcpAdapter;
+enum class IoMode { Blocking, NonBlocking };
+bool send_all(int fd, const void* data, size_t size);
+}
+""")
+
+        src = Path(d, "src")
+        src.mkdir()
+        (src / "tcp_adapter.cpp").write_text("""
+#include "platform_io/io_utils.h"
+namespace platform_io {
+bool send_all(int fd, const void* data, size_t size) { return true; }
+}
+""")
+
+        tests = Path(d, "tests")
+        tests.mkdir()
+        (tests / "test_tcp_adapter.cpp").write_text("""
+#include <gtest/gtest.h>
+TEST(TcpAdapterTest, SendsBytes) {
+  EXPECT_TRUE(true);
+}
+""")
+
+        Path(d, "CMakeLists.txt").write_text("""
+add_library(platform_io src/tcp_adapter.cpp)
+add_executable(platform_io_tests tests/test_tcp_adapter.cpp tests/test_missing.cpp)
+""")
+
+        index = RepositoryIndex()
+        index.scan(d)
+
+        assert index.query("TcpAdapter")[0].kind == "class"
+        assert index.query("IoMode")[0].kind == "enum"
+        assert any(sym.file == "src/tcp_adapter.cpp" for sym in index.query("send_all"))
+        assert any(sym.kind == "include" and sym.name == "platform_io/io_utils.h" for sym in index.all_symbols())
+        assert index.missing_file_references(d) == ["tests/test_missing.cpp"]
+
+
+def test_cmake_scan_ignores_generated_build_directories():
+    with tempfile.TemporaryDirectory() as d:
+        Path(d, "CMakeLists.txt").write_text("add_library(platform_io src/lib.cpp)\n")
+        Path(d, "src").mkdir()
+        Path(d, "src", "lib.cpp").write_text("")
+        generated = Path(d, "build", "CMakeFiles", "platform_io.dir")
+        generated.mkdir(parents=True)
+        (generated / "DependInfo.cmake").write_text("set(CMAKE_DEPENDS_DEPENDENCY_FILES src/generated.cpp)\n")
+
+        index = RepositoryIndex()
+        index.scan(d)
+
+        assert index.missing_file_references(d) == []
+
+
+def test_project_tree_includes_cpp_roots():
+    with tempfile.TemporaryDirectory() as d:
+        Path(d, "include", "platform_io").mkdir(parents=True)
+        Path(d, "include", "platform_io", "tcp_adapter.h").write_text("class TcpAdapter;")
+        Path(d, "src").mkdir()
+        Path(d, "src", "tcp_adapter.cpp").write_text("")
+        Path(d, "tests").mkdir()
+        Path(d, "tests", "test_tcp_adapter.cpp").write_text("")
+        Path(d, "CMakeLists.txt").write_text("")
+
+        index = RepositoryIndex()
+        index.scan(d)
+
+        tree = index.project_tree(d)
+        assert "CMakeLists.txt" in tree
+        assert "include/" in tree
+        assert "src/" in tree
+        assert "tests/" in tree
+        assert "tcp_adapter.cpp" in tree
+
+
 # ── Python class extraction ─────────────────────────────────────
 
 

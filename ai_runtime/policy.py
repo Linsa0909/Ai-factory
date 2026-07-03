@@ -14,6 +14,7 @@ STOP_CONDITIONS = {
 ROUTING: dict[str, str] = {
     "requirement": "claude",
     "design": "claude",
+    "read-code": "claude",
     "review": "claude",
     "testgen": "deepseek",
     "dev": "deepseek",

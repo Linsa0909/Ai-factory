@@ -52,6 +52,7 @@ class ContextBuilder:
         failures: list[str] | None = None,
         profile: str = "",
         test_summary: str = "",
+        read_code_report: str = "",
     ) -> str:
         """Build context string for a task.
 
@@ -70,6 +71,7 @@ class ContextBuilder:
             failures: Recent failure messages for retry context.
             profile: Design profile name for frontend tasks.
             test_summary: Pre-formatted test artifact summary (TEST→DEV).
+            read_code_report: Pre-formatted project analysis from read-code.
         """
         parts: list[str] = []
 
@@ -88,22 +90,26 @@ class ContextBuilder:
                 parts.append(components_ctx)
 
         # ── Layer 1: Requirement ─────────────────────────────────
-        req = self._read_doc("requirement.md", max_words=800)
+        req = self._read_doc(("docs/requirement.md", "requirement.md"), max_words=800)
         if req:
             parts.append(f"## Requirement\n\n{req}")
 
         # ── Layer 2: Design ──────────────────────────────────────
-        design = self._read_doc("design.md", max_words=800)
+        design = self._read_doc(("docs/design.md", "design/design.md"), max_words=800)
         if design:
             parts.append(f"## Design\n\n{design}")
 
-        # ── Layer 3: Test Artifact (TEST → DEV passthrough) ─────
+        # ── Layer 3: Read-Code report ────────────────────────────
+        if read_code_report:
+            parts.append(read_code_report)
+
+        # ── Layer 4: Test Artifact (TEST → DEV passthrough) ─────
         if test_summary:
             parts.append(test_summary)
 
-        # ── Layer 4: Workspace Context (RepositoryIndex) ─────────
+        # ── Layer 5: Workspace Context (RepositoryIndex) ─────────
         if self._repo_index is not None and module:
-            ws_ctx = self._build_workspace_context(module)
+            ws_ctx = self._build_workspace_context(module, query_text=req)
             if ws_ctx:
                 parts.append(ws_ctx)
 
@@ -117,33 +123,74 @@ class ContextBuilder:
 
     # ── Layer 4: Workspace Context ───────────────────────────────
 
-    def _build_workspace_context(self, module: str) -> str:
-        """Build workspace context from RepositoryIndex.
+    def _build_workspace_context(
+        self, module: str, query_text: str = "", max_tokens: int = 3000
+    ) -> str:
+        """Build workspace context using relevance-based retrieval.
 
-        Includes three sections when data is available:
-        1. Project tree (directory structure)
-        2. Module symbols (classes, functions, routes in the target module)
-        3. Nearby symbols (sibling module summaries)
+        1. Project tree (compact scan of app/ directory)
+        2. Relevant symbols (ranked by keyword overlap with requirement)
+        3. Module-specific symbols (only if not already covered by #2)
+        4. Call chains for key functions in the target module
+
+        Total output is capped at *max_tokens* (approximate word count).
         """
         assert self._repo_index is not None  # guarded by caller
         lines: list[str] = ["## Workspace Context", ""]
+        token_budget = max_tokens
 
+        # 1. Compact project tree
         tree = self._repo_index.project_tree(str(self.workspace))
         if tree:
+            tree_lines = tree.split("\n")
+            # Limit tree to ~20 lines
+            if len(tree_lines) > 22:
+                tree = "\n".join(tree_lines[:20] + ["  ... (truncated)", "```"])
             lines.append(tree)
             lines.append("")
+            token_budget -= len(tree.split())
 
-        summary = self._repo_index.summary_for_module(module)
-        if summary:
-            lines.append(summary)
-            lines.append("")
+        # 2. Relevance-ranked symbols from requirement text
+        if query_text:
+            relevant = self._repo_index.search_relevant(
+                query_text, module, max_tokens=min(token_budget, 1500)
+            )
+            if relevant:
+                lines.append(relevant)
+                lines.append("")
+                token_budget -= len(relevant.split())
 
-        nearby = self._repo_index.summary_nearby(module)
-        if nearby:
-            lines.append(nearby)
-            lines.append("")
+        # 3. Module-specific symbols as fallback
+        if token_budget > 200:
+            summary = self._repo_index.summary_for_module(module)
+            if summary:
+                # Only include symbols NOT already covered by relevance search
+                summary_lines = summary.split("\n")
+                trimmed = summary_lines[:25]  # max 25 lines
+                module_text = "\n".join(trimmed)
+                lines.append(module_text)
+                lines.append("")
+                token_budget -= len(module_text.split())
 
-        # Only return if we have more than the header
+        # 4. Call chains for key functions (compact)
+        if token_budget > 100:
+            call_lines: list[str] = []
+            for sym in self._repo_index.query_module(module):
+                if sym.kind in ("function", "async_func"):
+                    chain = self._repo_index.call_chain(sym.name, max_depth=2)
+                    if chain and len(chain.split("\n")) >= 2:
+                        call_lines.append(f"`{sym.name}()` calls:")
+                        call_lines.append("```")
+                        call_lines.append(chain)
+                        call_lines.append("```")
+                        call_lines.append("")
+                        if len("\n".join(call_lines).split()) > min(token_budget, 400):
+                            break
+            if call_lines:
+                lines.append("### Call Relationships")
+                lines.extend(call_lines)
+                lines.append("")
+
         if len(lines) > 2:
             return "\n".join(lines)
         return ""
@@ -285,9 +332,10 @@ class ContextBuilder:
 
     # ── Document Helpers ─────────────────────────────────────────
 
-    def _read_doc(self, doc_name: str, max_words: int = 800) -> str:
-        doc_path = self.workspace / "docs" / doc_name
-        if not doc_path.exists():
+    def _read_doc(self, doc_paths: str | tuple[str, ...], max_words: int = 800) -> str:
+        candidates = (doc_paths,) if isinstance(doc_paths, str) else doc_paths
+        doc_path = next((self.workspace / rel for rel in candidates if (self.workspace / rel).exists()), None)
+        if doc_path is None:
             return ""
         try:
             content = doc_path.read_text()

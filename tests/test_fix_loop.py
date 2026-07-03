@@ -147,6 +147,27 @@ async def test_fix_loop_retry_count_increments():
     assert task.retry_count == 2  # fixes happened in iterations 1 and 2, pass on 3
 
 
+async def test_fix_loop_accepts_failed_verify_task_from_runtime():
+    """Runtime marks verify FAILED before invoking fix loop."""
+    mock_adapter = MagicMock()
+    mock_runner = MagicMock()
+    mock_runner.run_pytest = AsyncMock(side_effect=[
+        ExecResult(success=False, command="pytest", stdout="FAILED test_a\nERROR test_a\nE assert 1 == 2", stderr="", exit_code=1),
+        ExecResult(success=True, command="pytest", stdout="passed", stderr="", exit_code=0),
+    ])
+    mock_adapter.run = AsyncMock(return_value=AgentResult(
+        success=True, output="fix", files_changed=[], tokens_used=10, model="deepseek",
+    ))
+
+    loop = AutoFixLoop(mock_adapter, mock_runner)
+    task = Task(id="FIX-TEST", type="verify", module="todo", max_retry=3, status=TaskStatus.FAILED)
+
+    result = await loop.run(task, "/tmp/workspace")
+
+    assert result == "resolved"
+    assert task.status == TaskStatus.VERIFYING
+
+
 async def test_fix_prompt_contains_rules():
     """FIX_PROMPT must include key constraint phrases."""
     assert "minimal changes" in FIX_PROMPT.lower()

@@ -42,18 +42,24 @@ FAIL_PYTEST = ExecResult(success=False, command="pytest",
 async def test_full_pipeline_all_pass(rt):
     """6 个 Task 全部成功 → pipeline 正常结束"""
     with patch.object(rt.adapter, 'run', AsyncMock(return_value=OK)):
-        with patch.object(rt.executor, 'run_pytest', AsyncMock(return_value=PASS_PYTEST)):
+        with patch.object(rt.executor, 'run_verification', AsyncMock(return_value=PASS_PYTEST)):
             result = await rt.run_until_done("test")
             assert result == "done"
 
     for t in rt.graph.all_tasks():
         assert t.status == TaskStatus.PASSED, f"{t.id} is {t.status.value}"
-    assert rt.graph.task_count() == 6
+    assert rt.graph.task_count() == 7
 
 
 async def test_dev_failure_escalates_to_human(rt):
     """DEV 失败 → HUMAN_REQUIRED (非 verify,不走 fix loop)"""
-    mock = [OK, OK, OK, AgentResult(success=False, output="err", files_changed=[], tokens_used=10, model="test")]
+    mock = [
+        OK,  # requirement
+        OK,  # design
+        OK,  # read-code
+        OK,  # testgen
+        AgentResult(success=False, output="err", files_changed=[], tokens_used=10, model="test"),
+    ]
     with patch.object(rt.adapter, 'run', side_effect=mock):
         result = await rt.run_until_done("fail")
         assert result in ("blocked", "done")
@@ -63,11 +69,12 @@ async def test_dev_failure_escalates_to_human(rt):
 
 async def test_fix_loop_runs_on_verify_failure(rt):
     """VERIFY 失败 → fix_loop 触发 → 修复后通过"""
-    pytest_results = [FAIL_PYTEST, PASS_PYTEST]
+    verify_result = FAIL_PYTEST
     with patch.object(rt.adapter, 'run', AsyncMock(return_value=OK)):
-        with patch.object(rt.executor, 'run_pytest', AsyncMock(side_effect=pytest_results)):
-            result = await rt.run_until_done("fix")
-            assert result == "done"
+        with patch.object(rt.executor, 'run_verification', AsyncMock(return_value=verify_result)):
+            with patch.object(rt.executor, 'run_pytest', AsyncMock(side_effect=[FAIL_PYTEST, PASS_PYTEST])):
+                result = await rt.run_until_done("fix")
+                assert result == "done"
     verify = rt.graph.get("VERIFY-FIX")
     assert verify.status == TaskStatus.PASSED
 
@@ -79,15 +86,15 @@ async def test_dag_execution_order(rt):
         order.append(task_type)
         return OK
     with patch.object(rt.adapter, 'run', AsyncMock(side_effect=track)):
-        with patch.object(rt.executor, 'run_pytest', AsyncMock(return_value=PASS_PYTEST)):
+        with patch.object(rt.executor, 'run_verification', AsyncMock(return_value=PASS_PYTEST)):
             await rt.run_until_done("dag")
-    assert order[:6] == ["requirement", "design", "testgen", "dev", "verify", "review"]
+    assert order[:6] == ["requirement", "design", "read-code", "testgen", "dev", "review"]
 
 
 async def test_event_bus_receives_events(rt):
     """Pipeline 执行时 EventBus 发出事件"""
     with patch.object(rt.adapter, 'run', AsyncMock(return_value=OK)):
-        with patch.object(rt.executor, 'run_pytest', AsyncMock(return_value=PASS_PYTEST)):
+        with patch.object(rt.executor, 'run_verification', AsyncMock(return_value=PASS_PYTEST)):
             await rt.submit("evt", requirement_path="", requirement_text="x")
             await rt.run_once()  # 只跑一个 task
             event = await rt.event_bus.next_event()
@@ -123,8 +130,9 @@ async def test_store_recovers_corrupted_json(workspace):
 async def test_fix_loop_max_retries_exceeded(rt):
     """反复同样失败直到超限 → HUMAN_REQUIRED"""
     with patch.object(rt.adapter, 'run', AsyncMock(return_value=OK)):
-        with patch.object(rt.executor, 'run_pytest', AsyncMock(return_value=FAIL_PYTEST)):
-            result = await rt.run_until_done("loop")
-            assert result in ("blocked", "done")
+        with patch.object(rt.executor, 'run_verification', AsyncMock(return_value=FAIL_PYTEST)):
+            with patch.object(rt.executor, 'run_pytest', AsyncMock(return_value=FAIL_PYTEST)):
+                result = await rt.run_until_done("loop")
+                assert result in ("blocked", "done")
     verify = rt.graph.get("VERIFY-LOOP")
     assert verify.status in (TaskStatus.HUMAN_REQUIRED, TaskStatus.PASSED)

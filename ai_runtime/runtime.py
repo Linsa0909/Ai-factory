@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from ai_runtime.task import Task
+from ai_runtime.task import Task, TaskStatus
 from ai_runtime.event import Event, EventType, EventBus
 from ai_runtime.graph import TaskGraph
 from ai_runtime.scheduler import Scheduler
@@ -17,11 +17,19 @@ from ai_runtime.capability_analyzer import CapabilityAnalyzer, DevelopmentPlan
 from ai_runtime.component_registry import ComponentRegistry
 from ai_runtime.repository_index import RepositoryIndex
 from ai_runtime.artifact import TestArtifact
+from ai_runtime.fsm import transition
 
 
 PROMPTS: dict[str, str] = {
     "requirement": "You are a senior PM. Convert the feature into structured requirements: # Feature # Functional Requirements # API Design # Data Model # Edge Cases # Test Focus. Output markdown.",
     "design": "You are a senior architect. Based on requirements, generate: # Architecture # Module Breakdown # Directory Structure # Data Flow # DB Schema # Error Handling. Output markdown.",
+    "read-code": (
+        "You are a senior codebase reviewer. Read the real repository context before implementation. "
+        "Report: project structure, build entrypoints, test entrypoints, core symbols, mismatches between "
+        "docs/design and code, missing generated files, placeholder tests, and verification risks. "
+        "For C/C++ projects, pay special attention to CMake file references, header/source linkage, "
+        "optional build flags, and whether tests are real. Output markdown."
+    ),
     "testgen": (
         "You are a senior test engineer. Generate pytest tests: unit tests, API tests, "
         "boundary tests, exception tests. Use httpx.AsyncClient. Target 85% coverage.\n\n"
@@ -91,6 +99,7 @@ class AIRuntime:
 
         # P0: TEST → DEV artifact passthrough (module → TestArtifact)
         self._test_artifacts: dict[str, TestArtifact] = {}
+        self._read_code_reports: dict[str, str] = {}
 
         for task in self.store.load_graph():
             self.graph.add(task)
@@ -105,10 +114,11 @@ class AIRuntime:
         return [
             Task(id=f"REQ-{fid}", type="requirement", module=feature, model="claude"),
             Task(id=f"DESIGN-{fid}", type="design", depends_on=[f"REQ-{fid}"], model="claude"),
-            Task(id=f"TEST-{fid}", type="testgen", depends_on=[f"DESIGN-{fid}"], model="deepseek"),
-            Task(id=f"DEV-{fid}", type="dev", depends_on=[f"TEST-{fid}"], model="deepseek"),
-            Task(id=f"VERIFY-{fid}", type="verify", depends_on=[f"DEV-{fid}"], model="deepseek"),
-            Task(id=f"REVIEW-{fid}", type="review", depends_on=[f"VERIFY-{fid}"], model="claude"),
+            Task(id=f"READ-{fid}", type="read-code", module=feature, depends_on=[f"DESIGN-{fid}"], model="claude"),
+            Task(id=f"TEST-{fid}", type="testgen", module=feature, depends_on=[f"READ-{fid}"], model="deepseek"),
+            Task(id=f"DEV-{fid}", type="dev", module=feature, depends_on=[f"TEST-{fid}"], model="deepseek"),
+            Task(id=f"VERIFY-{fid}", type="verify", module=feature, depends_on=[f"DEV-{fid}"], model="local"),
+            Task(id=f"REVIEW-{fid}", type="review", module=feature, depends_on=[f"VERIFY-{fid}"], model="claude"),
         ]
 
     def _make_frontend_tasks(self, feature: str) -> list[Task]:
@@ -142,6 +152,7 @@ class AIRuntime:
         for t in backend_tasks + frontend_tasks:
             self.graph.add(t)
         self.graph.validate()
+        self._mark_ready_tasks()
         self.store.save_graph(self.graph.all_tasks())
         return feature
 
@@ -160,6 +171,7 @@ class AIRuntime:
             result = await self._execute_task(task)
             if result.success:
                 self.scheduler.mark_passed(task)
+                self._mark_ready_tasks()
                 await self.event_bus.emit(Event(type=EventType.TASK_PASSED, task_id=task.id))
             else:
                 await self._handle_failure(task, result)
@@ -172,6 +184,20 @@ class AIRuntime:
         self.store.save_graph(self.graph.all_tasks())
         return "done" if self.scheduler.is_done() else "running"
 
+    def _mark_ready_tasks(self) -> None:
+        """Move pending tasks to READY when their dependencies have passed."""
+        for candidate in self.graph.all_tasks():
+            if candidate.status != TaskStatus.PENDING:
+                continue
+            if not candidate.depends_on:
+                transition(candidate, TaskStatus.READY)
+                continue
+            if all(
+                self.graph.get(dep_id).status == TaskStatus.PASSED
+                for dep_id in candidate.depends_on
+            ):
+                transition(candidate, TaskStatus.READY)
+
     async def run_until_done(self, feature: str) -> str:
         await self.submit(feature)
         for _ in range(30):
@@ -181,34 +207,51 @@ class AIRuntime:
         return "timeout"
 
     async def _execute_task(self, task: Task) -> AgentResult:
+        if task.type == "verify":
+            verify_result = await self.executor.run_verification()
+            output_parts = [verify_result.stdout, verify_result.stderr]
+            output = "\n".join(part for part in output_parts if part).strip()
+            return AgentResult(
+                success=verify_result.success,
+                output=output or verify_result.command,
+                files_changed=[],
+                tokens_used=0,
+                model="local",
+            )
+
         # P0: TEST → DEV artifact passthrough
         test_summary = ""
         if task.type == "dev" and task.module in self._test_artifacts:
             test_summary = self._test_artifacts[task.module].to_summary()
+        read_code_report = self._read_code_reports.get(task.module, "")
 
         context = self.context_builder.build(
             task_type=task.type, module=task.module,
             failures=[task.failure_reason] if task.failure_reason else None,
             profile=self._profile,
             test_summary=test_summary,
+            read_code_report=read_code_report,
         )
         prompt = PROMPTS.get(task.type, PROMPTS["dev"])
-        result = await self.adapter.run(task.type, prompt, context, str(self.workspace))
+        agent_result = await self.adapter.run(task.type, prompt, context, str(self.workspace))
 
         # Store output for downstream tasks and artifact extraction
-        task.outputs.append(result.output)
+        task.outputs.append(agent_result.output)
 
         # P0: After TEST passes, extract artifact for DEV
-        if task.type == "testgen" and result.success:
-            artifact = TestArtifact.from_agent_output(result.output, task.module)
+        if task.type == "testgen" and agent_result.success:
+            artifact = TestArtifact.from_agent_output(agent_result.output, task.module)
             if artifact.test_functions or artifact.api_contracts:
                 self._test_artifacts[task.module] = artifact
 
+        if task.type == "read-code" and agent_result.success:
+            self._read_code_reports[task.module] = agent_result.output
+
         # P0: After DEV passes, rescan index so subsequent tasks see new code
-        if task.type == "dev" and result.success:
+        if task.type == "dev" and agent_result.success:
             self.repo_index.scan(str(self.workspace))
 
-        return result
+        return agent_result
 
     async def _handle_failure(self, task: Task, result: AgentResult) -> None:
         self.scheduler.mark_failed(task, result.output[:500])
@@ -220,6 +263,7 @@ class AIRuntime:
             try:
                 await self.fix_loop.run(task, str(self.workspace))
                 self.scheduler.mark_passed(task)
+                self._mark_ready_tasks()
                 await self.event_bus.emit(Event(type=EventType.TASK_PASSED, task_id=task.id))
             except FixLoopConvergence as e:
                 self.scheduler.mark_human_required(task, str(e))

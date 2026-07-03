@@ -18,7 +18,9 @@ class Scheduler:
 
     @staticmethod
     def dispatch(task: Task) -> None:
-        """Move task through DISPATCHED → RUNNING. Caller must ensure READY first."""
+        """Move task through READY → DISPATCHED → RUNNING when needed."""
+        if task.status == TaskStatus.PENDING:
+            transition(task, TaskStatus.READY)
         transition(task, TaskStatus.DISPATCHED)
         transition(task, TaskStatus.RUNNING)
 

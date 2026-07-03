@@ -19,6 +19,29 @@ def test_build_reads_requirement_and_design():
         assert "Design" in ctx
 
 
+def test_build_reads_root_requirement_and_design_directory():
+    """Generated projects may keep docs at requirement.md and design/design.md."""
+    with tempfile.TemporaryDirectory() as d:
+        Path(d, "requirement.md").write_text("Root requirement content.")
+        Path(d, "design").mkdir()
+        Path(d, "design", "design.md").write_text("Nested design content.")
+
+        builder = ContextBuilder(d)
+        ctx = builder.build("codegen")
+
+        assert "Root requirement content." in ctx
+        assert "Nested design content." in ctx
+
+
+def test_build_includes_read_code_report():
+    with tempfile.TemporaryDirectory() as d:
+        builder = ContextBuilder(d)
+        ctx = builder.build("dev", module="platform_io", read_code_report="## Read-Code Report\n- CMakeLists references missing file")
+
+        assert "Read-Code Report" in ctx
+        assert "CMakeLists references missing file" in ctx
+
+
 def test_truncation_at_800_words():
     """Documents longer than 800 words are truncated with a marker."""
     with tempfile.TemporaryDirectory() as d:

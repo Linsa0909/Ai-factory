@@ -73,15 +73,14 @@ class TaskGraph:
         return list(self._tasks.values())
 
     def ready_tasks(self) -> list[Task]:
-        """Return tasks where all deps are PASSED and status is READY.
+        """Return pending/ready tasks whose dependencies are satisfied.
 
-        Tasks with no dependencies (root tasks) are always ready when READY.
-        Tasks that are still PENDING have not yet been marked ready — they must
-        be explicitly transitioned to READY before scheduling.
+        Root tasks are ready when they are still PENDING or already READY.
+        Downstream tasks become ready when all dependencies are PASSED.
         """
         ready: list[Task] = []
         for task in self._tasks.values():
-            if task.status != TaskStatus.READY:
+            if task.status not in (TaskStatus.PENDING, TaskStatus.READY):
                 continue
             if not task.depends_on:
                 ready.append(task)

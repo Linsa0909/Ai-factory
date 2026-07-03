@@ -79,6 +79,7 @@ class AutoFixLoop:
             # FAILED -> WAITING_RETRY per the FSM.
             if task.status == TaskStatus.VERIFYING:
                 transition(task, TaskStatus.FAILED)
+            if task.status == TaskStatus.FAILED:
                 transition(task, TaskStatus.WAITING_RETRY)
             transition(task, TaskStatus.FIXING)
             agent_result = await self._attempt_fix(task, result.stdout, workspace)

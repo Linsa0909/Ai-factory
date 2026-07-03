@@ -5,8 +5,10 @@ from pathlib import Path
 
 from ai_runtime.runtime import AIRuntime, PROMPTS
 from ai_runtime.task import TaskStatus
-from ai_runtime.fsm import transition
+from ai_runtime.task import Task
 from ai_runtime.artifact import TestArtifact
+from ai_runtime.agent_adapter import AgentResult
+from ai_runtime.executor import ExecResult
 
 
 def _init_git_repo(path: str | Path) -> None:
@@ -35,13 +37,13 @@ def test_runtime_creates_without_error():
         assert rt.scheduler is not None
 
 
-async def test_submit_creates_6_tasks():
+async def test_submit_creates_7_tasks():
     with tempfile.TemporaryDirectory() as d:
         _init_git_repo(d)
         rt = AIRuntime(d)
         feature = await rt.submit("todo-crud")
         assert feature == "todo-crud"
-        assert rt.graph.task_count() == 6
+        assert rt.graph.task_count() == 7
 
 
 async def test_submit_tasks_form_linear_dag():
@@ -53,10 +55,13 @@ async def test_submit_tasks_form_linear_dag():
         ids = {t.id for t in tasks}
         assert "REQ-TODO_CRUD" in ids
         assert "DESIGN-TODO_CRUD" in ids
+        assert "READ-TODO_CRUD" in ids
         assert "TEST-TODO_CRUD" in ids
         assert "DEV-TODO_CRUD" in ids
         assert "VERIFY-TODO_CRUD" in ids
         assert "REVIEW-TODO_CRUD" in ids
+        assert rt.graph.get("READ-TODO_CRUD").depends_on == ["DESIGN-TODO_CRUD"]
+        assert rt.graph.get("TEST-TODO_CRUD").depends_on == ["READ-TODO_CRUD"]
 
 
 def test_status_counts_tasks():
@@ -77,17 +82,14 @@ async def test_run_once_on_empty_graph_returns_done():
 
 
 def test_scheduler_picks_root_task():
-    """Submit a feature and verify scheduler picks the root task after READY transition."""
+    """Submit a feature and verify scheduler picks the ready root task."""
     with tempfile.TemporaryDirectory() as d:
         _init_git_repo(d)
         rt = AIRuntime(d)
         asyncio.run(rt.submit("test-feature"))
 
         req = rt.graph.get("REQ-TEST_FEATURE")
-        assert req.status == TaskStatus.PENDING
-
-        # Transition to READY (matching runtime's FSM flow)
-        transition(req, TaskStatus.READY)
+        assert req.status == TaskStatus.READY
 
         # Scheduler should now return root task as ready
         t = rt.scheduler.next_ready()
@@ -102,6 +104,7 @@ def test_scheduler_picks_root_task():
 def test_prompts_have_all_task_types():
     assert "requirement" in PROMPTS
     assert "design" in PROMPTS
+    assert "read-code" in PROMPTS
     assert "testgen" in PROMPTS
     assert "dev" in PROMPTS
     assert "review" in PROMPTS
@@ -149,6 +152,13 @@ def test_test_artifacts_dict_initialized():
         _init_git_repo(d)
         rt = AIRuntime(d)
         assert rt._test_artifacts == {}
+
+
+def test_read_code_reports_dict_initialized():
+    with tempfile.TemporaryDirectory() as d:
+        _init_git_repo(d)
+        rt = AIRuntime(d)
+        assert rt._read_code_reports == {}
 
 
 def test_test_artifact_extracted_from_agent_output():
@@ -214,3 +224,57 @@ def test_dev_task_context_includes_test_summary():
         assert "POST /users" in ctx
         assert "Workspace Context" in ctx
         assert "class User" in ctx
+
+
+async def test_read_code_report_is_injected_into_downstream_context():
+    with tempfile.TemporaryDirectory() as d:
+        _init_git_repo(d)
+        rt = AIRuntime(d)
+        rt._read_code_reports["platform-io"] = "## Read-Code Report\n- Missing test_can_adapter.cpp"
+
+        seen_contexts: list[str] = []
+
+        async def record_context(task_type: str, prompt: str, context: str, workspace: str) -> AgentResult:
+            seen_contexts.append(context)
+            return AgentResult(success=True, output="OK", files_changed=[], tokens_used=0, model="test")
+
+        rt.adapter.run = record_context  # type: ignore[method-assign]
+        await rt._execute_task(Task(id="TEST-PLATFORM_IO", type="testgen", module="platform-io"))
+
+        assert "Read-Code Report" in seen_contexts[0]
+        assert "Missing test_can_adapter.cpp" in seen_contexts[0]
+
+
+async def test_read_code_task_output_is_stored_for_downstream_tasks():
+    with tempfile.TemporaryDirectory() as d:
+        _init_git_repo(d)
+        rt = AIRuntime(d)
+
+        async def report(task_type: str, prompt: str, context: str, workspace: str) -> AgentResult:
+            return AgentResult(success=True, output="## Read-Code Report\n- Symbols scanned", files_changed=[], tokens_used=0, model="test")
+
+        rt.adapter.run = report  # type: ignore[method-assign]
+        result = await rt._execute_task(Task(id="READ-PLATFORM_IO", type="read-code", module="platform-io"))
+
+        assert result.success is True
+        assert rt._read_code_reports["platform-io"] == "## Read-Code Report\n- Symbols scanned"
+
+
+async def test_verify_task_runs_local_verification_not_agent():
+    with tempfile.TemporaryDirectory() as d:
+        _init_git_repo(d)
+        rt = AIRuntime(d)
+
+        async def fail_if_called(task_type: str, prompt: str, context: str, workspace: str) -> AgentResult:
+            raise AssertionError("verify should not call the agent adapter")
+
+        async def pass_verification() -> ExecResult:
+            return ExecResult(success=True, command="verify", stdout="ok", stderr="", exit_code=0)
+
+        rt.adapter.run = fail_if_called  # type: ignore[method-assign]
+        rt.executor.run_verification = pass_verification  # type: ignore[method-assign]
+
+        result = await rt._execute_task(Task(id="VERIFY-PLATFORM_IO", type="verify", module="platform-io"))
+
+        assert result.success is True
+        assert result.output == "ok"
