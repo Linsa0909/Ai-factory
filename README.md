@@ -33,6 +33,48 @@
   traces/
 ```
 
+## Harness Engineering
+
+当前 master 没有一个单独命名为 `harness/` 或 `HarnessEngine` 的目录，所以在文件树里看不到独立的 "harness engineering" 模块。现在的 harness engineering 是一组运行时约束和执行外壳，分布在以下模块中：
+
+| Harness 层 | 当前实现 | 作用 |
+| --- | --- | --- |
+| Orchestration harness | `AIRuntime`, `TaskGraph`, `Scheduler` | 把 agent 工作拆成 DAG，按依赖顺序运行 |
+| State harness | `Task`, `TaskStatus`, `fsm.transition()` | 强制任务只能走合法状态机，不允许跳步 |
+| Context harness | `ContextBuilder`, `RepositoryIndex` | 给 agent 注入需求、设计、read-code、测试摘要、真实代码符号 |
+| Execution harness | `AgentAdapter` | 隔离 Claude CLI 和 DeepSeek API 调用，统一成 `AgentResult` |
+| Verification harness | `ExecutionRunner` | 用本地命令判定生成结果是否真实通过 |
+| Recovery harness | `AutoFixLoop`, `check_convergence`, scope policy | verify 失败后自动修复，但受最大重试、同错停止和 scope 限制 |
+| Persistence harness | `RuntimeStore` | 持久化 DAG 状态，支持恢复运行 |
+| Snapshot harness | `SnapshotManager` | 每个任务运行前做 git checkpoint，支持回滚 |
+| Patch harness | `PatchEngine` | 解析 agent 输出的代码块并安全写入文件；当前尚未完整接入主 runtime 流程 |
+
+也就是说，当前 harness engineering 不是业务代码生成本身，而是包住 agent 的工程化控制层。它负责回答这些问题：
+
+- agent 什么时候能运行？
+- agent 能看到什么上下文？
+- agent 输出如何记录和传递？
+- 生成结果用什么本地命令验证？
+- 失败后是否允许自动修？
+- 修复什么时候必须停止并交给人？
+- 任务状态如何持久化？
+- 每一步是否有可回滚 checkpoint？
+
+如果后续要把这个概念产品化，可以把这些分散能力收敛成更明确的目录结构：
+
+```text
+ai_runtime/harness/
+  orchestration.py
+  context.py
+  verification.py
+  recovery.py
+  persistence.py
+  snapshots.py
+  patches.py
+```
+
+当前没有这样拆，是因为 P0 代码还保持小模块直接协作；README 里的 "Harness Engineering" 用来说明现有工程外壳在哪里，以及未来应该如何收敛。
+
 ## 安装
 
 开发环境：
@@ -425,4 +467,3 @@ Executor 自测会真实启动子进程。为了避免递归，`ExecutionRunner.
 - `PatchEngine` 已能解析 agent 输出代码块，但 runtime 里还没有完整接上自动应用补丁的产品化闭环。
 - `read-code` 报告当前保存在 task output 和运行时内存映射中，还没有单独落为 `read-code.md`。
 - 前端 verify 当前复用 `verify` 类型，后续可拆出更细的 frontend verification runner。
-
