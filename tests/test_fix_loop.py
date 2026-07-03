@@ -1,5 +1,7 @@
 import pytest
 from unittest.mock import AsyncMock, MagicMock
+from pathlib import Path
+import tempfile
 from ai_runtime.fix_loop import AutoFixLoop, FixLoopConvergence, FIX_PROMPT
 from ai_runtime.task import Task, TaskStatus
 from ai_runtime.agent_adapter import AgentResult
@@ -40,7 +42,11 @@ async def test_fix_loop_raises_on_max_retries():
 
     mock_runner.run_pytest = AsyncMock(side_effect=diff_errors)
     mock_adapter.run = AsyncMock(return_value=AgentResult(
-        success=True, output="mock fix", files_changed=[], tokens_used=10, model="deepseek",
+        success=True,
+        output="```python:backend/app/todo/service.py\ndef fixed():\n    return True\n```",
+        files_changed=[],
+        tokens_used=10,
+        model="deepseek",
     ))
 
     loop = AutoFixLoop(mock_adapter, mock_runner)
@@ -64,7 +70,11 @@ async def test_fix_loop_raises_on_same_error_repeated():
         stderr="", exit_code=1,
     ))
     mock_adapter.run = AsyncMock(return_value=AgentResult(
-        success=True, output="try fix", files_changed=[], tokens_used=10, model="deepseek",
+        success=True,
+        output="```python:backend/app/todo/service.py\ndef fixed():\n    return True\n```",
+        files_changed=[],
+        tokens_used=10,
+        model="deepseek",
     ))
 
     loop = AutoFixLoop(mock_adapter, mock_runner)
@@ -106,9 +116,11 @@ async def test_fix_loop_raises_on_scope_violation():
         stderr="", exit_code=1,
     ))
     mock_adapter.run = AsyncMock(return_value=AgentResult(
-        success=True, output="fixed",
-        files_changed=["backend/app/core/db.py"],  # FORBIDDEN
-        tokens_used=10, model="deepseek",
+        success=True,
+        output="```python:backend/app/core/db.py\nx = 1\n```",
+        files_changed=[],
+        tokens_used=10,
+        model="deepseek",
     ))
 
     loop = AutoFixLoop(mock_adapter, mock_runner)
@@ -136,7 +148,11 @@ async def test_fix_loop_retry_count_increments():
 
     mock_runner.run_pytest = AsyncMock(side_effect=eventually_pass)
     mock_adapter.run = AsyncMock(return_value=AgentResult(
-        success=True, output="fix", files_changed=[], tokens_used=10, model="deepseek",
+        success=True,
+        output="```python:backend/app/todo/service.py\ndef fixed():\n    return True\n```",
+        files_changed=[],
+        tokens_used=10,
+        model="deepseek",
     ))
 
     loop = AutoFixLoop(mock_adapter, mock_runner)
@@ -156,7 +172,11 @@ async def test_fix_loop_accepts_failed_verify_task_from_runtime():
         ExecResult(success=True, command="pytest", stdout="passed", stderr="", exit_code=0),
     ])
     mock_adapter.run = AsyncMock(return_value=AgentResult(
-        success=True, output="fix", files_changed=[], tokens_used=10, model="deepseek",
+        success=True,
+        output="```python:backend/app/todo/service.py\ndef fixed():\n    return True\n```",
+        files_changed=[],
+        tokens_used=10,
+        model="deepseek",
     ))
 
     loop = AutoFixLoop(mock_adapter, mock_runner)
@@ -166,6 +186,57 @@ async def test_fix_loop_accepts_failed_verify_task_from_runtime():
 
     assert result == "resolved"
     assert task.status == TaskStatus.VERIFYING
+
+
+async def test_fix_loop_applies_agent_patch_before_next_verification():
+    with tempfile.TemporaryDirectory() as d:
+        mock_adapter = MagicMock()
+        mock_runner = MagicMock()
+        mock_runner.run_pytest = AsyncMock(side_effect=[
+            ExecResult(success=False, command="pytest", stdout="FAILED test_a\nERROR test_a\nE assert 1 == 2", stderr="", exit_code=1),
+            ExecResult(success=True, command="pytest", stdout="passed", stderr="", exit_code=0),
+        ])
+        mock_adapter.run = AsyncMock(return_value=AgentResult(
+            success=True,
+            output="```python:backend/app/todo/service.py\ndef fixed():\n    return True\n```",
+            files_changed=[],
+            tokens_used=10,
+            model="deepseek",
+        ))
+
+        loop = AutoFixLoop(mock_adapter, mock_runner)
+        task = Task(id="FIX-TEST", type="verify", module="todo", max_retry=3, status=TaskStatus.FAILED)
+
+        result = await loop.run(task, d)
+
+        assert result == "resolved"
+        assert "def fixed" in Path(d, "backend", "app", "todo", "service.py").read_text()
+
+
+async def test_fix_loop_fails_when_fix_agent_returns_no_patch():
+    with tempfile.TemporaryDirectory() as d:
+        mock_adapter = MagicMock()
+        mock_runner = MagicMock()
+        mock_runner.run_pytest = AsyncMock(return_value=ExecResult(
+            success=False,
+            command="pytest",
+            stdout="FAILED test_a\nERROR test_a\nE assert 1 == 2",
+            stderr="",
+            exit_code=1,
+        ))
+        mock_adapter.run = AsyncMock(return_value=AgentResult(
+            success=True,
+            output="Try changing the implementation.",
+            files_changed=[],
+            tokens_used=10,
+            model="deepseek",
+        ))
+
+        loop = AutoFixLoop(mock_adapter, mock_runner)
+        task = Task(id="FIX-TEST", type="verify", module="todo", max_retry=3, status=TaskStatus.FAILED)
+
+        with pytest.raises(FixLoopConvergence, match="No file patches"):
+            await loop.run(task, d)
 
 
 async def test_fix_prompt_contains_rules():

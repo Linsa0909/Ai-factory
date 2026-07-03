@@ -47,7 +47,7 @@
 | Recovery harness | `AutoFixLoop`, `check_convergence`, scope policy | verify 失败后自动修复，但受最大重试、同错停止和 scope 限制 |
 | Persistence harness | `RuntimeStore` | 持久化 DAG 状态，支持恢复运行 |
 | Snapshot harness | `SnapshotManager` | 每个任务运行前做 git checkpoint，支持回滚 |
-| Patch harness | `PatchEngine` | 解析 agent 输出的代码块并安全写入文件；当前尚未完整接入主 runtime 流程 |
+| Patch harness | `PatchEngine` | 解析 agent 输出的代码块，先预览和 scope 校验，再原子写入文件 |
 
 也就是说，当前 harness engineering 不是业务代码生成本身，而是包住 agent 的工程化控制层。它负责回答这些问题：
 
@@ -74,6 +74,71 @@ ai_runtime/harness/
 ```
 
 当前没有这样拆，是因为 P0 代码还保持小模块直接协作；README 里的 "Harness Engineering" 用来说明现有工程外壳在哪里，以及未来应该如何收敛。
+
+## 自动落盘闭环
+
+生成型 agent 现在必须返回带文件路径的 fenced code block。Runtime 会自动执行：
+
+```text
+agent output
+  -> PatchEngine.preview()
+  -> scope 校验
+  -> PatchEngine.extract_and_apply()
+  -> AgentResult.files_changed
+  -> RepositoryIndex rescan
+  -> verify
+  -> fix_loop
+  -> fix patch apply
+  -> verify again
+```
+
+会自动落盘的任务：
+
+```text
+testgen
+dev
+component-test
+page-dev
+e2e-test
+docs
+```
+
+不会自动落盘的任务：
+
+```text
+requirement
+design
+read-code
+review
+```
+
+这些任务默认只作为 Markdown 输出和上下文传递。
+
+支持的代码块格式：
+
+````markdown
+```python:backend/app/user/service.py
+...complete file content...
+```
+
+```cpp:src/io.cpp
+...complete file content...
+```
+
+```hpp:include/platform_io/io.hpp
+...complete file content...
+```
+
+```cmake:CMakeLists.txt
+...complete file content...
+```
+
+```tsx:frontend/src/pages/Home.tsx
+...complete file content...
+```
+````
+
+如果生成型任务只返回解释文字、没有文件 patch，任务会失败，不能被标记为通过。
 
 ## 安装
 
@@ -190,6 +255,60 @@ asyncio.run(main())
 PY
 ```
 
+## DeepSeek 模型配置
+
+DeepSeek 调用由 `AgentAdapter` 统一处理。默认配置：
+
+```text
+model: deepseek-v4-flash
+temperature: 0.2
+max_tokens: 65536
+```
+
+未显式指定模型时，agentdevos 会做一次本地、确定性的复杂度路由：
+
+| 场景 | 模型 | 输出上限 |
+| --- | --- | --- |
+| 简单 `testgen/dev/page-dev`，上下文短，改动集中 | `deepseek-v4-flash` | `65536` |
+| C++/CMake、链接错误、多模块、长上下文、安全/并发/迁移类复杂生成 | `deepseek-v4-pro` | 至少 `131072` |
+
+这个分类不依赖模型自评，而是由 `AgentAdapter.resolve_deepseek_settings()` 根据 task type 和上下文信号判断。当前强信号包括：
+
+- `CMakeLists.txt`
+- `.cpp/.cc/.cxx/.hpp/.hh/.hxx`
+- `linkage`、`undefined reference`
+- `concurrency/thread`
+- `security/auth/migration`
+- `multi-module/multiple modules`
+- 上下文长度达到复杂任务阈值
+
+如果你明确配置了模型，自动分类会关闭，完全使用你的配置。
+
+可以通过构造参数覆盖：
+
+```python
+from ai_runtime.agent_adapter import AgentAdapter
+
+adapter = AgentAdapter(
+    deepseek_api_key="...",
+    deepseek_model="deepseek-v4-pro",
+    deepseek_temperature=0.1,
+    deepseek_max_tokens=131072,
+)
+```
+
+也可以通过环境变量覆盖：
+
+```bash
+export AGENTDEVOS_DEEPSEEK_MODEL=deepseek-v4-pro
+export AGENTDEVOS_DEEPSEEK_TEMPERATURE=0.1
+export AGENTDEVOS_DEEPSEEK_MAX_TOKENS=131072
+```
+
+`max_tokens` 可以提高，但不能设置成真正无限。模型有上下文长度和输出长度上限；不传 `max_tokens` 也只是使用服务默认值，不等于无限。工程上建议按任务复杂度配置上限，避免一次生成过大导致成本、延迟和重试风险失控。
+
+前端代码生成同样走 DeepSeek。差别是前端任务会先注入 profile context，例如 `profiles/linear-enterprise` 里的风格、组件、测试偏好，让 `component-test/page-dev/e2e-test` 在统一 UI 风格下生成代码。后续如果引入外部 skills，建议把它们沉淀成 profile 或 prompt 片段，而不是让每次任务临时联网找风格。
+
 ## DAG 流程
 
 后端任务链：
@@ -302,15 +421,15 @@ FSM 的好处：
 | `requirement` | Claude | PM | 结构化需求：功能、API、数据模型、边界、测试重点 | 输入给 `design` |
 | `design` | Claude | Architect | 架构、模块拆分、目录结构、数据流、错误处理 | 输入给 `read-code` 和前端设计 |
 | `read-code` | Claude | Codebase reviewer | 真实代码审查报告：结构、入口、符号、风险、文档/代码差异 | 注入 `testgen/dev/review` 上下文 |
-| `testgen` | DeepSeek | Test engineer | 测试代码块；同时提取 `TestArtifact` | 注入 `dev`，约束实现必须满足测试 |
-| `dev` | DeepSeek | Developer | 实现代码块 | 进入本地 verify |
+| `testgen` | DeepSeek flash/pro | Test engineer | 测试代码块；同时提取 `TestArtifact` | 注入 `dev`，约束实现必须满足测试 |
+| `dev` | DeepSeek flash/pro | Developer | 实现代码块 | 进入本地 verify |
 | `verify` | Local | Executor | 本地命令输出，不走 agent | 失败时进入 fix loop |
 | `review` | Claude | Reviewer | HIGH/MEDIUM/LOW 问题清单 | 最终质量审查 |
 | `docs` | DeepSeek | Technical writer | README/API/deploy 文档 | 文档输出 |
 | `ui-design` | Claude | UI designer | 前端组件树、页面布局、状态管理、API 接入点 | 输入前端测试/开发 |
-| `component-test` | DeepSeek | Frontend test engineer | Vitest/Testing Library 测试 | 输入前端开发 |
-| `page-dev` | DeepSeek | React developer | 页面和组件实现 | 输入 E2E |
-| `e2e-test` | DeepSeek | QA engineer | Playwright E2E 测试 | 输入前端 verify |
+| `component-test` | DeepSeek flash/pro | Frontend test engineer | Vitest/Testing Library 测试 | 输入前端开发 |
+| `page-dev` | DeepSeek flash/pro | React developer | 页面和组件实现 | 输入 E2E |
+| `e2e-test` | DeepSeek flash/pro | QA engineer | Playwright E2E 测试 | 输入前端 verify |
 
 目标项目常见文档：
 
@@ -340,9 +459,10 @@ design/design.md
 3. `read-code` 基于真实仓库索引检查设计和代码是否一致。
 4. `testgen` 同时看到需求、设计、read-code 报告和代码索引，生成更贴近真实项目的测试。
 5. `dev` 会拿到 `TestArtifact`，知道哪些测试、API 合约必须通过。
-6. `verify` 不问模型，直接跑本地验证命令。
-7. `fix_loop` 只在 verify 失败时运行，且受 scope 和 convergence 约束。
-8. `review` 在本地验证通过后做最终质量审查。
+6. `PatchEngine` 自动把 `testgen/dev/page-dev` 等任务输出的代码块落盘。
+7. `verify` 不问模型，直接跑本地验证命令。
+8. `fix_loop` 只在 verify 失败时运行，且受 scope 和 convergence 约束；修复输出也必须是可落盘 patch。
+9. `review` 在本地验证通过后做最终质量审查。
 
 上下文层级：
 
@@ -359,6 +479,7 @@ Recent Failures
 这种协作方式的好处：
 
 - agent 不再只靠 prompt 猜文件名、符号和构建入口
+- agent 不能只输出解释文字冒充实现；生成型任务必须返回可应用文件 patch
 - 测试先约束开发，开发后必须跑本地验证
 - 本地验证失败不能被 agent 文本回答覆盖
 - 自动修复有最大重试和收敛停止条件
@@ -456,6 +577,7 @@ Executor 自测会真实启动子进程。为了避免递归，`ExecutionRunner.
 - FSM 防止非法状态和隐藏跳步
 - RepositoryIndex 让 agent 基于真实代码生成
 - read-code 让实现前先做代码审查
+- PatchEngine 让生成代码必须真正写入工作区，不能停留在文本回答
 - verify 本地执行，避免模型自评
 - C++/CMake 门禁能发现缺测试、缺文件、占位测试、ctest 未注册
 - FixLoop 有停止条件，避免无限修复
@@ -464,6 +586,5 @@ Executor 自测会真实启动子进程。为了避免递归，`ExecutionRunner.
 ## 当前限制
 
 - 还没有正式 CLI，当前以 Python API 使用。
-- `PatchEngine` 已能解析 agent 输出代码块，但 runtime 里还没有完整接上自动应用补丁的产品化闭环。
 - `read-code` 报告当前保存在 task output 和运行时内存映射中，还没有单独落为 `read-code.md`。
 - 前端 verify 当前复用 `verify` 类型，后续可拆出更细的 frontend verification runner。

@@ -7,6 +7,7 @@ from ai_runtime.executor import ExecutionRunner
 from ai_runtime.convergence import check_convergence, error_signature, ConvergenceError
 from ai_runtime.scope import validate_patch_scope
 from ai_runtime.policy import SCOPE_ALLOWED, SCOPE_FORBIDDEN
+from ai_runtime.patch_engine import PatchApplyError, PatchEngine
 
 
 FIX_PROMPT = """You are fixing test failures in a Python project.
@@ -33,9 +34,15 @@ class FixLoopConvergence(Exception):
 class AutoFixLoop:
     """Handle pytest failure -> fix -> retry -> converge or escalate to human."""
 
-    def __init__(self, adapter: AgentAdapter, runner: ExecutionRunner) -> None:
+    def __init__(
+        self,
+        adapter: AgentAdapter,
+        runner: ExecutionRunner,
+        patcher: PatchEngine | None = None,
+    ) -> None:
         self.adapter = adapter
         self.runner = runner
+        self.patcher = patcher
 
     async def run(self, task: Task, workspace: str) -> str:
         """
@@ -89,19 +96,47 @@ class AutoFixLoop:
                     f"Fix agent failed: {agent_result.output[:200]}"
                 )
 
-            # Step 4: Scope check (if files were changed)
-            if agent_result.files_changed:
-                patterns = [p.format(module=task.module) for p in SCOPE_ALLOWED.get("fix", SCOPE_ALLOWED["fix"])]
-                ok, violations = validate_patch_scope(
-                    agent_result.files_changed, patterns, SCOPE_FORBIDDEN, workspace,
-                )
-                if not ok:
-                    raise FixLoopConvergence(f"Scope violation: {violations}")
+            agent_result.files_changed = self._apply_fix_patches(
+                task, agent_result.output, workspace,
+            )
 
             transition(task, TaskStatus.VERIFYING)
             task.retry_count = iteration
 
         raise FixLoopConvergence(f"Max retries ({task.max_retry}) exceeded")
+
+    def _apply_fix_patches(
+        self, task: Task, agent_output: str, workspace: str,
+    ) -> list[str]:
+        patcher = self.patcher or PatchEngine(workspace)
+        try:
+            preview = patcher.preview(agent_output)
+            if not preview:
+                raise FixLoopConvergence("No file patches found in fix agent output")
+
+            changed_files = [patch.path for patch in preview]
+            patterns = [
+                p.format(module=task.module)
+                for p in SCOPE_ALLOWED.get("fix", SCOPE_ALLOWED["fix"])
+            ]
+            patterns.extend([
+                "src/*",
+                "include/*",
+                "CMakeLists.txt",
+                "cmake/*",
+                "frontend/src/*",
+                "app/*",
+            ])
+            ok, violations = validate_patch_scope(
+                changed_files, patterns, SCOPE_FORBIDDEN, workspace,
+            )
+            if not ok:
+                raise FixLoopConvergence(f"Scope violation: {violations}")
+
+            applied = patcher.extract_and_apply(agent_output)
+            return [patch.path for patch in applied]
+        except PatchApplyError as exc:
+            raise FixLoopConvergence(str(exc)) from exc
 
     async def _attempt_fix(self, task: Task, test_output: str, workspace: str) -> AgentResult:
         """Send test failure to agent and get a fix."""

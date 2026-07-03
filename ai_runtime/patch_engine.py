@@ -12,7 +12,19 @@ class AppliedPatch(NamedTuple):
     lines_removed: int
 
 
-_CODE_EXTS = (".py", ".ts", ".tsx", ".js", ".css", ".jsx")
+class PendingPatch(NamedTuple):
+    path: str
+    content: str
+
+
+_CODE_EXTS = (
+    ".py", ".ts", ".tsx", ".js", ".jsx", ".css",
+    ".md", ".json", ".yaml", ".yml",
+    ".h", ".hpp", ".hh", ".hxx", ".cpp", ".cc", ".cxx", ".c",
+    ".cmake",
+)
+_SPECIAL_PATCH_FILES = {"CMakeLists.txt"}
+_FENCE_LANG = r"[A-Za-z0-9_+.#-]+"
 
 
 class PatchApplyError(Exception):
@@ -44,7 +56,7 @@ class PatchEngine:
 
         Atomic: if any file write fails, rollback all previously applied patches.
         """
-        patches = self._extract_patches(ai_output)
+        patches = self.preview(ai_output)
         if not patches:
             raise PatchApplyError("No file patches found in AI output")
 
@@ -52,7 +64,9 @@ class PatchEngine:
         snapshots: dict[str, str] = {}  # path -> original content
 
         try:
-            for file_path, content in patches:
+            for patch in patches:
+                file_path = patch.path
+                content = patch.content
                 # Security: reject absolute paths (path escape attempt)
                 if file_path.startswith("/"):
                     raise PatchApplyError(f"Path escape denied: {file_path}")
@@ -103,51 +117,56 @@ class PatchEngine:
                 raise PatchApplyError(str(e), partial=applied) from e
             raise
 
-    def _extract_patches(self, ai_output: str) -> list[tuple[str, str]]:
+    def preview(self, ai_output: str) -> list[PendingPatch]:
+        """Parse AI output and return candidate file patches without writing."""
+        return self._extract_patches(ai_output)
+
+    def _extract_patches(self, ai_output: str) -> list[PendingPatch]:
         """Extract (file_path, content) pairs from AI output."""
-        patches: list[tuple[str, str]] = []
+        patches: list[PendingPatch] = []
 
         # Format A: ```python:path/to/file.py\n...code...\n```
         pattern_a = re.compile(
-            r"```(?:python|python3)?:([^\s\n]+)\s*\n(.*?)```",
+            rf"```{_FENCE_LANG}:([^\s\n]+)\s*\n(.*?)```",
             re.DOTALL,
         )
         for m in pattern_a.finditer(ai_output):
             file_path = m.group(1).strip()
             content = m.group(2).strip()
-            if content and (
-                file_path.startswith("/")
-                or any(file_path.endswith(ext) for ext in _CODE_EXTS)
-            ):
-                patches.append((file_path, content))
+            if content and _is_supported_patch_path(file_path):
+                patches.append(PendingPatch(file_path, content))
 
         # Format B: ## File: path/to/file.py\n```python\n...code...\n```
         pattern_b = re.compile(
-            r"##\s*File:\s*([^\s\n]+)\s*\n```(?:python|python3)?\s*\n(.*?)```",
+            rf"##\s*File:\s*([^\s\n]+)\s*\n```(?:{_FENCE_LANG})?\s*\n(.*?)```",
             re.DOTALL,
         )
         for m in pattern_b.finditer(ai_output):
             file_path = m.group(1).strip()
             content = m.group(2).strip()
-            if content and (
-                file_path.startswith("/")
-                or any(file_path.endswith(ext) for ext in _CODE_EXTS)
-            ):
-                patches.append((file_path, content))
+            if content and _is_supported_patch_path(file_path):
+                patches.append(PendingPatch(file_path, content))
 
         # Format C: ```python\n# path/to/file.py\n...code...\n```
         # Common in DeepSeek output — uses a comment as a file marker.
         pattern_c = re.compile(
-            r"```(?:python|python3|typescript|tsx|ts)?\s*\n\s*#\s*([^\s\n]+\.[^\s\n]+)\s*\n(.*?)```",
+            rf"```(?:{_FENCE_LANG})?\s*\n\s*(?:#|//)\s*([^\s\n]+)\s*\n(.*?)```",
             re.DOTALL,
         )
         for m in pattern_c.finditer(ai_output):
             file_path = m.group(1).strip()
             content = m.group(2).strip()
-            if content and (
-                file_path.startswith("/")
-                or any(file_path.endswith(ext) for ext in _CODE_EXTS)
-            ):
-                patches.append((file_path, content))
+            if content and _is_supported_patch_path(file_path):
+                patches.append(PendingPatch(file_path, content))
 
         return patches
+
+
+def _is_supported_patch_path(file_path: str) -> bool:
+    path = file_path.lstrip("/")
+    name = Path(path).name
+    return (
+        file_path.startswith("/")
+        or name in _SPECIAL_PATCH_FILES
+        or any(path.endswith(ext) for ext in _CODE_EXTS)
+    )

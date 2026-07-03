@@ -278,3 +278,64 @@ async def test_verify_task_runs_local_verification_not_agent():
 
         assert result.success is True
         assert result.output == "ok"
+
+
+async def test_dev_task_applies_agent_code_blocks_and_rescans_index():
+    with tempfile.TemporaryDirectory() as d:
+        _init_git_repo(d)
+        rt = AIRuntime(d)
+
+        async def codegen(task_type: str, prompt: str, context: str, workspace: str) -> AgentResult:
+            return AgentResult(
+                success=True,
+                output="```python:backend/app/user/service.py\ndef get_user():\n    return {'id': 1}\n```",
+                files_changed=[],
+                tokens_used=0,
+                model="test",
+            )
+
+        rt.adapter.run = codegen  # type: ignore[method-assign]
+        result = await rt._execute_task(Task(id="DEV-USER", type="dev", module="user"))
+
+        generated = Path(d, "backend", "app", "user", "service.py")
+        assert result.success is True
+        assert result.files_changed == ["backend/app/user/service.py"]
+        assert "def get_user" in generated.read_text()
+        assert rt.repo_index.query("get_user")
+
+
+async def test_code_generation_task_fails_when_no_patch_blocks_are_returned():
+    with tempfile.TemporaryDirectory() as d:
+        _init_git_repo(d)
+        rt = AIRuntime(d)
+
+        async def no_patch(task_type: str, prompt: str, context: str, workspace: str) -> AgentResult:
+            return AgentResult(success=True, output="I implemented it conceptually.", files_changed=[], tokens_used=0, model="test")
+
+        rt.adapter.run = no_patch  # type: ignore[method-assign]
+        result = await rt._execute_task(Task(id="DEV-USER", type="dev", module="user"))
+
+        assert result.success is False
+        assert "No file patches" in result.output
+
+
+async def test_generated_patch_outside_task_scope_fails_before_write():
+    with tempfile.TemporaryDirectory() as d:
+        _init_git_repo(d)
+        rt = AIRuntime(d)
+
+        async def out_of_scope(task_type: str, prompt: str, context: str, workspace: str) -> AgentResult:
+            return AgentResult(
+                success=True,
+                output="```python:.ai-factory/state/secret.py\nx = 1\n```",
+                files_changed=[],
+                tokens_used=0,
+                model="test",
+            )
+
+        rt.adapter.run = out_of_scope  # type: ignore[method-assign]
+        result = await rt._execute_task(Task(id="DEV-USER", type="dev", module="user"))
+
+        assert result.success is False
+        assert "Scope violation" in result.output
+        assert not Path(d, ".ai-factory", "state", "secret.py").exists()

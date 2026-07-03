@@ -73,3 +73,114 @@ async def test_deepseek_malformed_response_returns_agentresult():
 
     assert result.success is False
     assert result.model == "deepseek"
+
+
+async def test_deepseek_model_settings_default_to_v4_flash():
+    adapter = AgentAdapter(deepseek_api_key="test-key")
+
+    assert adapter.deepseek_settings.model == "deepseek-v4-flash"
+    assert adapter.deepseek_settings.temperature == 0.2
+    assert adapter.deepseek_settings.max_tokens == 65536
+
+
+async def test_deepseek_model_settings_can_be_overridden_by_env(monkeypatch):
+    monkeypatch.setenv("AGENTDEVOS_DEEPSEEK_MODEL", "deepseek-v4-pro")
+    monkeypatch.setenv("AGENTDEVOS_DEEPSEEK_TEMPERATURE", "0.1")
+    monkeypatch.setenv("AGENTDEVOS_DEEPSEEK_MAX_TOKENS", "131072")
+
+    adapter = AgentAdapter(deepseek_api_key="test-key")
+
+    assert adapter.deepseek_settings.model == "deepseek-v4-pro"
+    assert adapter.deepseek_settings.temperature == 0.1
+    assert adapter.deepseek_settings.max_tokens == 131072
+
+
+async def test_deepseek_request_uses_configured_model_settings():
+    adapter = AgentAdapter(
+        deepseek_api_key="test-key",
+        deepseek_model="deepseek-v4-pro",
+        deepseek_max_tokens=131072,
+        deepseek_temperature=0.1,
+    )
+    mock_client = AsyncMock(spec=httpx.AsyncClient)
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.json.return_value = {
+        "choices": [{"message": {"content": "ok"}}],
+        "usage": {"total_tokens": 5},
+    }
+    mock_client.post.return_value = mock_response
+
+    with patch("httpx.AsyncClient") as mock_cls:
+        mock_cls.return_value = mock_client
+        mock_client.__aenter__.return_value = mock_client
+        result = await adapter._run_deepseek("prompt", "context", "/tmp")
+
+    payload = mock_client.post.call_args.kwargs["json"]
+    assert result.success is True
+    assert payload["model"] == "deepseek-v4-pro"
+    assert payload["temperature"] == 0.1
+    assert payload["max_tokens"] == 131072
+
+
+async def test_deepseek_request_uses_routed_complex_model_settings():
+    adapter = AgentAdapter(deepseek_api_key="test-key")
+    mock_client = AsyncMock(spec=httpx.AsyncClient)
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.json.return_value = {
+        "choices": [{"message": {"content": "ok"}}],
+        "usage": {"total_tokens": 5},
+    }
+    mock_client.post.return_value = mock_response
+
+    with patch("httpx.AsyncClient") as mock_cls:
+        mock_cls.return_value = mock_client
+        mock_client.__aenter__.return_value = mock_client
+        result = await adapter.run(
+            "dev",
+            "prompt",
+            "CMakeLists.txt\ninclude/app/service.hpp\nsrc/service.cpp\nlinkage risk",
+            "/tmp",
+        )
+
+    payload = mock_client.post.call_args.kwargs["json"]
+    assert result.success is True
+    assert payload["model"] == "deepseek-v4-pro"
+    assert payload["max_tokens"] == 131072
+
+
+async def test_deepseek_routes_simple_codegen_to_flash():
+    adapter = AgentAdapter(deepseek_api_key="test-key")
+
+    settings = adapter.resolve_deepseek_settings("testgen", "simple pytest for one function")
+
+    assert settings.model == "deepseek-v4-flash"
+    assert settings.max_tokens == 65536
+
+
+async def test_deepseek_routes_complex_cpp_dev_to_v4_pro():
+    adapter = AgentAdapter(deepseek_api_key="test-key")
+    context = """
+## Workspace Context
+CMakeLists.txt
+include/platform_io/io_utils.h
+src/io_factory.cpp
+C++ header/source linkage risk
+"""
+
+    settings = adapter.resolve_deepseek_settings("dev", context)
+
+    assert settings.model == "deepseek-v4-pro"
+    assert settings.max_tokens == 131072
+
+
+async def test_deepseek_explicit_model_override_disables_complex_routing():
+    adapter = AgentAdapter(
+        deepseek_api_key="test-key",
+        deepseek_model="deepseek-v4-flash",
+    )
+
+    settings = adapter.resolve_deepseek_settings("dev", "CMakeLists.txt and complex C++")
+
+    assert settings.model == "deepseek-v4-flash"

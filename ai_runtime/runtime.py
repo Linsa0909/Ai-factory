@@ -12,12 +12,26 @@ from ai_runtime.context import ContextBuilder
 from ai_runtime.agent_adapter import AgentAdapter, AgentResult
 from ai_runtime.executor import ExecutionRunner
 from ai_runtime.fix_loop import AutoFixLoop, FixLoopConvergence
-from ai_runtime.patch_engine import PatchEngine
+from ai_runtime.patch_engine import PatchApplyError, PatchEngine
 from ai_runtime.capability_analyzer import CapabilityAnalyzer, DevelopmentPlan
 from ai_runtime.component_registry import ComponentRegistry
 from ai_runtime.repository_index import RepositoryIndex
 from ai_runtime.artifact import TestArtifact
 from ai_runtime.fsm import transition
+from ai_runtime.scope import validate_patch_scope
+
+
+CODE_PRODUCING_TASKS = {
+    "testgen", "dev", "component-test", "page-dev", "e2e-test", "docs",
+}
+
+DEFAULT_FORBIDDEN_PATTERNS = [
+    ".git/*",
+    ".ai-factory/*",
+    "profiles/*",
+    "build/*",
+    ".codegraph/*",
+]
 
 
 PROMPTS: dict[str, str] = {
@@ -31,18 +45,28 @@ PROMPTS: dict[str, str] = {
         "optional build flags, and whether tests are real. Output markdown."
     ),
     "testgen": (
-        "You are a senior test engineer. Generate pytest tests: unit tests, API tests, "
-        "boundary tests, exception tests. Use httpx.AsyncClient. Target 85% coverage.\n\n"
-        "OUTPUT FORMAT: For each file, use a code block with a file path comment:\n"
-        "```python\n# tests/test_{feature}.py\n...test code...\n```\n"
-        "Use conftest.py fixtures (client, app). Import from app.{module}.*."
+        "You are a senior test engineer. Generate tests for the real project type shown in context. "
+        "For Python/FastAPI, use pytest/httpx when appropriate. For CMake/C++, use GoogleTest and "
+        "make sure CMake can discover the test file. For frontend, use Vitest + Testing Library.\n\n"
+        "OUTPUT REQUIREMENTS:\n"
+        "1. Include a short Patch Manifest listing files to create or modify.\n"
+        "2. Output every file as a fenced code block with a file path, for example:\n"
+        "```python:tests/test_feature.py\n...complete file content...\n```\n"
+        "or:\n"
+        "```cpp:tests/test_feature.cpp\n...complete file content...\n```\n"
+        "3. Do not return prose-only answers. If no file patch is needed, explain why explicitly."
     ),
     "dev": (
-        "You are a senior Python dev. Implement the feature: type annotations, logging, "
-        "exception handling, unified response {\"code\":0,\"data\":...,\"message\":\"\"}. "
-        "Do NOT modify test files.\n\n"
-        "OUTPUT FORMAT: For each file, use a code block with a file path comment:\n"
-        "```python\n# app/{module}/filename.py\n...complete code...\n```"
+        "You are a senior implementation engineer. Implement the feature in the real project type "
+        "shown by the repository context. Use existing symbols and files; do not invent paths that "
+        "conflict with the project tree. Do NOT modify test files.\n\n"
+        "OUTPUT REQUIREMENTS:\n"
+        "1. Include a short Patch Manifest listing files to create or modify.\n"
+        "2. Output every changed file as a complete fenced code block with a file path:\n"
+        "```python:backend/app/{module}/file.py\n...complete file content...\n```\n"
+        "```cpp:src/file.cpp\n...complete file content...\n```\n"
+        "```hpp:include/project/file.hpp\n...complete file content...\n```\n"
+        "3. Return complete file contents, not diffs."
     ),
     "review": "You are a strict code reviewer. Check: null safety, concurrency, injection, resource leaks, duplicates, circular deps, edge cases, missing tests, perf, SOLID. Output markdown with HIGH/MEDIUM/LOW per issue.",
     "docs": "You are a technical writer. Generate: README.md, API docs, deploy guide. Output markdown.",
@@ -50,20 +74,22 @@ PROMPTS: dict[str, str] = {
     "ui-design": "You are a senior UI designer. Based on the prototype and requirements, design the frontend component tree: # Component Hierarchy # Page Layout # State Management # API Integration Points. Output markdown.",
     "component-test": (
         "You are a senior frontend test engineer. Generate frontend tests. "
-        "Use Vitest + Testing Library. Test: rendering, user interaction, API mock, error states.\n\n"
-        "OUTPUT FORMAT: ```typescript\n# frontend/src/__tests__/Component.test.tsx\n...test code...\n```"
+        "Use Vitest + Testing Library. Test: rendering, user interaction, API mock, error states. "
+        "Follow the injected design profile and available components.\n\n"
+        "OUTPUT FORMAT: ```tsx:frontend/src/__tests__/Component.test.tsx\n...complete test file...\n```"
     ),
     "page-dev": (
         "You are a senior React developer. Implement frontend pages based on the prototype. "
         "You MUST follow the DESIGN PROFILE and use the AVAILABLE COMPONENTS injected in the "
         "context — do NOT recreate Button, Card, Input, or any listed component. Only create "
-        "NEW components for business-specific UI. Wrap every page in PageShell.\n\n"
-        "OUTPUT FORMAT: ```tsx\n# frontend/src/pages/PageName.tsx\n...complete code...\n```"
+        "NEW components for business-specific UI. Wrap every page in PageShell. Keep visual style "
+        "consistent with the local profile; do not invent a new visual language.\n\n"
+        "OUTPUT FORMAT: ```tsx:frontend/src/pages/PageName.tsx\n...complete file content...\n```"
     ),
     "e2e-test": (
         "You are a QA engineer. Generate Playwright E2E tests. "
         "Test: full user flow, API integration, error handling.\n\n"
-        "OUTPUT FORMAT: ```typescript\n# tests/e2e/feature.spec.ts\n...test code...\n```"
+        "OUTPUT FORMAT: ```typescript:tests/e2e/feature.spec.ts\n...complete test file...\n```"
     ),
 }
 
@@ -90,7 +116,7 @@ class AIRuntime:
         self.adapter = AgentAdapter(deepseek_api_key=deepseek_api_key)
         self.executor = ExecutionRunner(workspace)
         self.patcher = PatchEngine(workspace)
-        self.fix_loop = AutoFixLoop(self.adapter, self.executor)
+        self.fix_loop = AutoFixLoop(self.adapter, self.executor, self.patcher)
         self.event_bus = EventBus()
         self.analyzer = CapabilityAnalyzer()
         self.registry = ComponentRegistry(pd)
@@ -235,6 +261,9 @@ class AIRuntime:
         prompt = PROMPTS.get(task.type, PROMPTS["dev"])
         agent_result = await self.adapter.run(task.type, prompt, context, str(self.workspace))
 
+        if agent_result.success and task.type in CODE_PRODUCING_TASKS:
+            agent_result = self._apply_agent_patches(task, agent_result)
+
         # Store output for downstream tasks and artifact extraction
         task.outputs.append(agent_result.output)
 
@@ -252,6 +281,49 @@ class AIRuntime:
             self.repo_index.scan(str(self.workspace))
 
         return agent_result
+
+    def _apply_agent_patches(self, task: Task, result: AgentResult) -> AgentResult:
+        try:
+            preview = self.patcher.preview(result.output)
+            if not preview:
+                return AgentResult(
+                    success=False,
+                    output="No file patches found in AI output",
+                    files_changed=[],
+                    tokens_used=result.tokens_used,
+                    model=result.model,
+                )
+            changed_files = [patch.path for patch in preview]
+            ok, violations = validate_patch_scope(
+                changed_files=changed_files,
+                allowed_patterns=_allowed_patterns_for_task(task.type, task.module),
+                forbidden_patterns=DEFAULT_FORBIDDEN_PATTERNS,
+                workspace=str(self.workspace),
+            )
+            if not ok:
+                return AgentResult(
+                    success=False,
+                    output=f"Scope violation: {violations}",
+                    files_changed=[],
+                    tokens_used=result.tokens_used,
+                    model=result.model,
+                )
+            applied = self.patcher.extract_and_apply(result.output)
+            return AgentResult(
+                success=True,
+                output=result.output,
+                files_changed=[patch.path for patch in applied],
+                tokens_used=result.tokens_used,
+                model=result.model,
+            )
+        except PatchApplyError as exc:
+            return AgentResult(
+                success=False,
+                output=str(exc),
+                files_changed=[],
+                tokens_used=result.tokens_used,
+                model=result.model,
+            )
 
     async def _handle_failure(self, task: Task, result: AgentResult) -> None:
         self.scheduler.mark_failed(task, result.output[:500])
@@ -301,3 +373,36 @@ class AIRuntime:
         if fe_tasks:
             result["frontend"] = {"total": len(fe_tasks), "passed": fe_passed}
         return result
+
+
+def _allowed_patterns_for_task(task_type: str, module: str = "") -> list[str]:
+    module_path = module.replace("-", "_")
+    if task_type in ("testgen", "component-test", "e2e-test"):
+        return [
+            "tests/*",
+            "backend/tests/*",
+            "frontend/src/*",
+        ]
+    if task_type == "page-dev":
+        return [
+            "frontend/src/*",
+            "app/*",
+        ]
+    if task_type == "docs":
+        return [
+            "README.md",
+            "docs/*",
+            "*.md",
+        ]
+    if task_type == "dev":
+        return [
+            f"backend/app/{module}/*",
+            f"backend/app/{module_path}/*",
+            f"app/{module}/*",
+            f"app/{module_path}/*",
+            "src/*",
+            "include/*",
+            "CMakeLists.txt",
+            "cmake/*",
+        ]
+    return ["*"]

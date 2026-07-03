@@ -80,7 +80,7 @@ def test_overwrite_existing_file():
 
 
 def test_extract_ignores_non_py_files():
-    """Files without .py extension in path should NOT be extracted."""
+    """Unsupported paths should not be extracted; docs are now valid patches."""
     with tempfile.TemporaryDirectory() as d:
         engine = PatchEngine(d)
         ai_output = (
@@ -89,8 +89,10 @@ def test_extract_ignores_non_py_files():
             '```python:backend/app/README.md\n# docs\n```'
         )
         patches = engine.extract_and_apply(ai_output)
-        assert len(patches) == 1
-        assert patches[0].path == "backend/app/todo/service.py"
+        assert {p.path for p in patches} == {
+            "backend/app/todo/service.py",
+            "backend/app/README.md",
+        }
 
 
 def test_multiple_formats_mixed():
@@ -111,3 +113,50 @@ def test_serial_write_failure_rolls_back():
     # which tests that a path escape on the second file triggers rollback
     # of the first file.
     pass
+
+
+def test_preview_extracts_without_writing_files():
+    with tempfile.TemporaryDirectory() as d:
+        engine = PatchEngine(d)
+        ai_output = '```python:backend/app/todo/service.py\ndef get():\n    return []\n```'
+
+        patches = engine.preview(ai_output)
+
+        assert len(patches) == 1
+        assert patches[0].path == "backend/app/todo/service.py"
+        assert "def get" in patches[0].content
+        assert not (Path(d) / "backend/app/todo/service.py").exists()
+
+
+def test_extract_cpp_cmake_markdown_and_json_files():
+    with tempfile.TemporaryDirectory() as d:
+        engine = PatchEngine(d)
+        ai_output = (
+            '```cpp:src/io.cpp\nint answer() { return 42; }\n```\n'
+            '```hpp:include/io.hpp\n#pragma once\nint answer();\n```\n'
+            '```cmake:CMakeLists.txt\nadd_library(io src/io.cpp)\n```\n'
+            '```markdown:README.md\n# Docs\n```\n'
+            '```json:feature_list.json\n{"features": []}\n```'
+        )
+
+        patches = engine.extract_and_apply(ai_output)
+
+        assert {p.path for p in patches} == {
+            "src/io.cpp",
+            "include/io.hpp",
+            "CMakeLists.txt",
+            "README.md",
+            "feature_list.json",
+        }
+        assert (Path(d) / "CMakeLists.txt").read_text() == "add_library(io src/io.cpp)"
+
+
+def test_extract_comment_marker_with_slash_comment():
+    with tempfile.TemporaryDirectory() as d:
+        engine = PatchEngine(d)
+        ai_output = '```tsx\n// frontend/src/App.tsx\nexport function App() { return null }\n```'
+
+        patches = engine.extract_and_apply(ai_output)
+
+        assert len(patches) == 1
+        assert patches[0].path == "frontend/src/App.tsx"

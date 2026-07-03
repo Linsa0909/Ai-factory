@@ -39,9 +39,33 @@ FAIL_PYTEST = ExecResult(success=False, command="pytest",
                          stdout="FAILED x\nERROR x\nE   assert 1 == 2", stderr="", exit_code=1)
 
 
+def agent_ok_for(task_type: str) -> AgentResult:
+    if task_type == "testgen":
+        return AgentResult(
+            success=True,
+            output="```python:tests/test_generated.py\ndef test_generated():\n    assert True\n```",
+            files_changed=[],
+            tokens_used=10,
+            model="test",
+        )
+    if task_type == "dev":
+        return AgentResult(
+            success=True,
+            output="```cpp:src/generated.cpp\nint generated() { return 1; }\n```",
+            files_changed=[],
+            tokens_used=10,
+            model="test",
+        )
+    return OK
+
+
+async def routed_ok(task_type, prompt, context, workspace):
+    return agent_ok_for(task_type)
+
+
 async def test_full_pipeline_all_pass(rt):
     """6 个 Task 全部成功 → pipeline 正常结束"""
-    with patch.object(rt.adapter, 'run', AsyncMock(return_value=OK)):
+    with patch.object(rt.adapter, 'run', AsyncMock(side_effect=routed_ok)):
         with patch.object(rt.executor, 'run_verification', AsyncMock(return_value=PASS_PYTEST)):
             result = await rt.run_until_done("test")
             assert result == "done"
@@ -57,7 +81,7 @@ async def test_dev_failure_escalates_to_human(rt):
         OK,  # requirement
         OK,  # design
         OK,  # read-code
-        OK,  # testgen
+        agent_ok_for("testgen"),
         AgentResult(success=False, output="err", files_changed=[], tokens_used=10, model="test"),
     ]
     with patch.object(rt.adapter, 'run', side_effect=mock):
@@ -70,7 +94,7 @@ async def test_dev_failure_escalates_to_human(rt):
 async def test_fix_loop_runs_on_verify_failure(rt):
     """VERIFY 失败 → fix_loop 触发 → 修复后通过"""
     verify_result = FAIL_PYTEST
-    with patch.object(rt.adapter, 'run', AsyncMock(return_value=OK)):
+    with patch.object(rt.adapter, 'run', AsyncMock(side_effect=routed_ok)):
         with patch.object(rt.executor, 'run_verification', AsyncMock(return_value=verify_result)):
             with patch.object(rt.executor, 'run_pytest', AsyncMock(side_effect=[FAIL_PYTEST, PASS_PYTEST])):
                 result = await rt.run_until_done("fix")
@@ -84,7 +108,7 @@ async def test_dag_execution_order(rt):
     order = []
     async def track(task_type, prompt, context, workspace):
         order.append(task_type)
-        return OK
+        return agent_ok_for(task_type)
     with patch.object(rt.adapter, 'run', AsyncMock(side_effect=track)):
         with patch.object(rt.executor, 'run_verification', AsyncMock(return_value=PASS_PYTEST)):
             await rt.run_until_done("dag")
@@ -93,7 +117,7 @@ async def test_dag_execution_order(rt):
 
 async def test_event_bus_receives_events(rt):
     """Pipeline 执行时 EventBus 发出事件"""
-    with patch.object(rt.adapter, 'run', AsyncMock(return_value=OK)):
+    with patch.object(rt.adapter, 'run', AsyncMock(side_effect=routed_ok)):
         with patch.object(rt.executor, 'run_verification', AsyncMock(return_value=PASS_PYTEST)):
             await rt.submit("evt", requirement_path="", requirement_text="x")
             await rt.run_once()  # 只跑一个 task
@@ -129,7 +153,7 @@ async def test_store_recovers_corrupted_json(workspace):
 
 async def test_fix_loop_max_retries_exceeded(rt):
     """反复同样失败直到超限 → HUMAN_REQUIRED"""
-    with patch.object(rt.adapter, 'run', AsyncMock(return_value=OK)):
+    with patch.object(rt.adapter, 'run', AsyncMock(side_effect=routed_ok)):
         with patch.object(rt.executor, 'run_verification', AsyncMock(return_value=FAIL_PYTEST)):
             with patch.object(rt.executor, 'run_pytest', AsyncMock(return_value=FAIL_PYTEST)):
                 result = await rt.run_until_done("loop")
