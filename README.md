@@ -265,6 +265,54 @@ asyncio.run(main())
 PY
 ```
 
+## Provider 和 Skill 宿主模式
+
+`AgentAdapter` 现在支持 provider-neutral 路由。默认行为保持兼容：
+
+```text
+requirement/design/read-code/review -> claude
+testgen/dev/docs                    -> deepseek
+verify                              -> local
+```
+
+也就是说，不改构造参数时，旧的 Claude CLI + DeepSeek API 自动调用方式仍然可用。
+
+如果把 agentdevos 封装成 Codex、Reasonix 或其他宿主 agent 的 skill，可以显式使用 host 模式：
+
+```python
+from ai_runtime.agent_adapter import AgentAdapter, AgentRequest, AgentResult
+from ai_runtime.runtime import AIRuntime
+
+async def host_handler(request: AgentRequest) -> AgentResult:
+    # 由 skill 的宿主层把 request.prompt / request.context 交给当前 AI agent，
+    # 再把宿主 agent 产出的 markdown 或代码块封装成 AgentResult。
+    output = await run_current_host_agent(request)
+    return AgentResult(
+        success=True,
+        output=output,
+        files_changed=[],
+        tokens_used=0,
+        model="host",
+    )
+
+rt = AIRuntime(
+    workspace="/path/to/project",
+    agent_adapter=AgentAdapter.host_mode(host_handler=host_handler),
+)
+```
+
+host 模式下，`requirement/design/read-code/testgen/dev/review` 等 agent 任务都会路由给注入的 `host_handler`。Python runtime 本身不会假装能直接调用“当前 Codex/Reasonix 大脑”；它只提供 `AgentRequest` 边界。宿主 skill 负责把这个请求交给当前 AI agent，再把输出交还 runtime。
+
+无论 provider 是 host、Claude CLI 还是 DeepSeek，下面这些工程闭环保持不变：
+
+- `ContextBuilder` 注入需求、设计、read-code、测试摘要和真实代码索引
+- `PatchEngine` 解析带路径的代码块并落盘
+- scope 校验阻止越界改文件
+- `TestArtifact` 从真实测试文件反扫并注入 DEV
+- `ExecutionRunner` 本地验证，不依赖模型自评
+- `AutoFixLoop` 在 verify 失败后按重试和收敛规则修复
+- `.ai-factory` 记录状态、上下文产物、prompt、snapshot、trace
+
 ## DeepSeek 模型配置
 
 DeepSeek 调用由 `AgentAdapter` 统一处理。默认配置：

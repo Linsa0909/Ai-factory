@@ -1,19 +1,35 @@
-"""Unified adapter for calling Claude (CLI) and DeepSeek (API). P0: no streaming, no MCP."""
+"""Provider-neutral adapter for host, Claude CLI, and DeepSeek agent calls."""
 
 from __future__ import annotations
 
 import asyncio
 import datetime
+import inspect
 import json
 import os
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Protocol
 
 from ai_runtime.policy import ROUTING
 
 COMPLEX_DEEPSEEK_MODEL = "deepseek-v4-pro"
 COMPLEX_DEEPSEEK_MIN_TOKENS = 131072
 COMPLEX_DEEPSEEK_CONTEXT_CHARS = 12000
+HOST_TASKS = {
+    "requirement",
+    "design",
+    "read-code",
+    "testgen",
+    "dev",
+    "docs",
+    "review",
+    "ui-design",
+    "component-test",
+    "page-dev",
+    "e2e-test",
+}
 
 
 @dataclass
@@ -26,6 +42,58 @@ class AgentResult:
     model: str
 
 
+@dataclass(frozen=True)
+class AgentRequest:
+    """Provider-neutral request passed to an agent implementation."""
+
+    task_type: str
+    prompt: str
+    context: str
+    workspace: str
+    role: str = ""
+    expected_output: str = ""
+    metadata: dict[str, str] = field(default_factory=dict)
+
+
+class AgentProvider(Protocol):
+    """Minimal interface for pluggable agent providers."""
+
+    async def run(self, request: AgentRequest) -> AgentResult:
+        """Execute an agent request and return normalized output."""
+
+
+HostAgentHandler = Callable[[AgentRequest], AgentResult | Awaitable[AgentResult]]
+
+
+class HostAgentProvider:
+    """Delegate agent work to the embedding host, such as Codex or Reasonix.
+
+    The Python runtime cannot call the current host model by itself. A skill or
+    embedding layer injects a handler that turns AgentRequest into AgentResult.
+    """
+
+    def __init__(self, handler: HostAgentHandler | None = None) -> None:
+        self.handler = handler
+
+    async def run(self, request: AgentRequest) -> AgentResult:
+        if self.handler is None:
+            return AgentResult(
+                success=False,
+                output=(
+                    "HostAgentProvider requires an injected handler from the "
+                    "embedding agent runtime."
+                ),
+                files_changed=[],
+                tokens_used=0,
+                model="host",
+            )
+
+        result = self.handler(request)
+        if inspect.isawaitable(result):
+            result = await result
+        return result
+
+
 @dataclass
 class DeepSeekSettings:
     model: str = "deepseek-v4-flash"
@@ -34,7 +102,7 @@ class DeepSeekSettings:
 
 
 class AgentAdapter:
-    """Unified adapter for calling Claude via CLI and DeepSeek via API."""
+    """Route task requests to host, Claude CLI, DeepSeek, or custom providers."""
 
     def __init__(
         self,
@@ -43,7 +111,15 @@ class AgentAdapter:
         deepseek_model: str = "",
         deepseek_temperature: float | None = None,
         deepseek_max_tokens: int | None = None,
+        routing: Mapping[str, str] | None = None,
+        default_provider: str = "deepseek",
+        host_handler: HostAgentHandler | None = None,
+        providers: Mapping[str, AgentProvider] | None = None,
     ) -> None:
+        self._routing = dict(routing or ROUTING)
+        self._default_provider = default_provider
+        self.providers = dict(providers or {})
+        self.providers.setdefault("host", HostAgentProvider(host_handler))
         self.deepseek_api_key = deepseek_api_key or os.getenv("DEEPSEEK_API_KEY", "")
         self.deepseek_base_url = deepseek_base_url or os.getenv(
             "DEEPSEEK_BASE_URL", "https://api.deepseek.com"
@@ -64,16 +140,60 @@ class AgentAdapter:
             ),
         )
 
+    @classmethod
+    def host_mode(
+        cls,
+        host_handler: HostAgentHandler | None = None,
+        deepseek_api_key: str = "",
+        deepseek_base_url: str = "",
+        deepseek_model: str = "",
+        deepseek_temperature: float | None = None,
+        deepseek_max_tokens: int | None = None,
+        providers: Mapping[str, AgentProvider] | None = None,
+    ) -> "AgentAdapter":
+        """Create an adapter that routes agent tasks to the embedding host."""
+        routing = {task_type: "host" for task_type in HOST_TASKS}
+        return cls(
+            deepseek_api_key=deepseek_api_key,
+            deepseek_base_url=deepseek_base_url,
+            deepseek_model=deepseek_model,
+            deepseek_temperature=deepseek_temperature,
+            deepseek_max_tokens=deepseek_max_tokens,
+            routing=routing,
+            default_provider="host",
+            host_handler=host_handler,
+            providers=providers,
+        )
+
     def route(self, task_type: str) -> str:
-        """Return the model name for a given task type."""
-        return ROUTING.get(task_type, "deepseek")
+        """Return the provider name for a given task type."""
+        return self._routing.get(task_type, self._default_provider)
 
     async def run(self, task_type: str, prompt: str, context: str, workspace: str) -> AgentResult:
-        """Dispatch to the correct model and return result."""
-        model = self.route(task_type)
-        if model == "claude":
+        """Dispatch to the configured provider and return a normalized result."""
+        provider_name = self.route(task_type)
+        if provider_name == "claude":
             return await self._run_claude(prompt, context, workspace)
-        return await self._run_deepseek(prompt, context, workspace, task_type=task_type)
+        if provider_name == "deepseek":
+            return await self._run_deepseek(prompt, context, workspace, task_type=task_type)
+
+        provider = self.providers.get(provider_name)
+        if provider is None:
+            return AgentResult(
+                success=False,
+                output=f"Agent provider not configured: {provider_name}",
+                files_changed=[],
+                tokens_used=0,
+                model=provider_name,
+            )
+
+        return await provider.run(AgentRequest(
+            task_type=task_type,
+            prompt=prompt,
+            context=context,
+            workspace=workspace,
+            role=provider_name,
+        ))
 
     def resolve_deepseek_settings(self, task_type: str, context: str) -> DeepSeekSettings:
         """Pick DeepSeek settings for this request without overriding explicit model config."""

@@ -2,7 +2,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 
-from ai_runtime.agent_adapter import AgentAdapter, AgentResult
+from ai_runtime.agent_adapter import AgentAdapter, AgentRequest, AgentResult, HostAgentProvider
 
 
 async def test_route_returns_claude_for_design():
@@ -23,6 +23,75 @@ async def test_route_returns_deepseek_for_codegen():
 async def test_route_returns_deepseek_for_unknown():
     adapter = AgentAdapter()
     assert adapter.route("nonexistent") == "deepseek"
+
+
+async def test_host_provider_uses_injected_handler():
+    seen: list[AgentRequest] = []
+
+    async def handler(request: AgentRequest) -> AgentResult:
+        seen.append(request)
+        return AgentResult(
+            success=True,
+            output=f"handled {request.task_type}",
+            files_changed=[],
+            tokens_used=0,
+            model="host",
+        )
+
+    provider = HostAgentProvider(handler)
+    result = await provider.run(AgentRequest(
+        task_type="design",
+        prompt="prompt",
+        context="context",
+        workspace="/tmp/project",
+    ))
+
+    assert result.success is True
+    assert result.output == "handled design"
+    assert seen[0].task_type == "design"
+    assert seen[0].workspace == "/tmp/project"
+
+
+async def test_host_provider_without_handler_returns_clear_error():
+    provider = HostAgentProvider()
+
+    result = await provider.run(AgentRequest(
+        task_type="dev",
+        prompt="prompt",
+        context="context",
+        workspace="/tmp/project",
+    ))
+
+    assert result.success is False
+    assert result.model == "host"
+    assert "requires an injected handler" in result.output
+
+
+async def test_host_mode_routes_all_agent_tasks_to_host_without_deepseek_key(monkeypatch):
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+
+    async def handler(request: AgentRequest) -> AgentResult:
+        return AgentResult(
+            success=True,
+            output=f"host {request.task_type}",
+            files_changed=[],
+            tokens_used=0,
+            model="host",
+        )
+
+    adapter = AgentAdapter.host_mode(host_handler=handler)
+
+    assert adapter.route("requirement") == "host"
+    assert adapter.route("design") == "host"
+    assert adapter.route("read-code") == "host"
+    assert adapter.route("testgen") == "host"
+    assert adapter.route("dev") == "host"
+    assert adapter.route("review") == "host"
+
+    result = await adapter.run("dev", "prompt", "context", "/tmp/project")
+
+    assert result.success is True
+    assert result.output == "host dev"
 
 
 async def test_deepseek_returns_error_without_api_key(monkeypatch):

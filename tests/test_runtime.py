@@ -7,7 +7,7 @@ from ai_runtime.runtime import AIRuntime, PROMPTS
 from ai_runtime.task import TaskStatus
 from ai_runtime.task import Task
 from ai_runtime.artifact import TestArtifact
-from ai_runtime.agent_adapter import AgentResult
+from ai_runtime.agent_adapter import AgentAdapter, AgentRequest, AgentResult
 from ai_runtime.executor import ExecResult
 
 
@@ -420,6 +420,31 @@ async def test_dev_task_applies_agent_code_blocks_and_rescans_index():
         assert result.files_changed == ["backend/app/user/service.py"]
         assert "def get_user" in generated.read_text()
         assert rt.repo_index.query("get_user")
+
+
+async def test_runtime_accepts_host_agent_adapter_for_codegen():
+    with tempfile.TemporaryDirectory() as d:
+        _init_git_repo(d)
+
+        async def host_handler(request: AgentRequest) -> AgentResult:
+            assert request.task_type == "dev"
+            return AgentResult(
+                success=True,
+                output="```python:backend/app/user/service.py\ndef get_user():\n    return {'id': 1}\n```",
+                files_changed=[],
+                tokens_used=0,
+                model="host",
+            )
+
+        rt = AIRuntime(d, agent_adapter=AgentAdapter.host_mode(host_handler=host_handler))
+
+        result = await rt._execute_task(Task(id="DEV-USER", type="dev", module="user"))
+
+        generated = Path(d, "backend", "app", "user", "service.py")
+        assert result.success is True
+        assert result.model == "host"
+        assert result.files_changed == ["backend/app/user/service.py"]
+        assert "def get_user" in generated.read_text()
 
 
 async def test_code_generation_task_fails_when_no_patch_blocks_are_returned():

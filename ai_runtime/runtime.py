@@ -102,7 +102,8 @@ class AIRuntime:
     """Facade: wires components, exposes submit/status/run_once. No business logic."""
 
     def __init__(self, workspace: str, deepseek_api_key: str = "",
-                 profile: str = "", profiles_dir: str = "") -> None:
+                 profile: str = "", profiles_dir: str = "",
+                 agent_adapter: AgentAdapter | None = None) -> None:
         self.workspace = Path(workspace)
         self.store = RuntimeStore(workspace)
         self.graph = TaskGraph()
@@ -117,7 +118,7 @@ class AIRuntime:
         self.context_builder = ContextBuilder(
             workspace, profiles_dir=pd, repo_index=self.repo_index,
         )
-        self.adapter = AgentAdapter(deepseek_api_key=deepseek_api_key)
+        self.adapter = agent_adapter or AgentAdapter(deepseek_api_key=deepseek_api_key)
         self.executor = ExecutionRunner(workspace)
         self.patcher = PatchEngine(workspace)
         self.fix_loop = AutoFixLoop(self.adapter, self.executor, self.patcher)
