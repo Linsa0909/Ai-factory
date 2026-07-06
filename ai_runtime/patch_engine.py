@@ -122,7 +122,7 @@ class PatchEngine:
             rel_path = full_path.relative_to(self.workspace)
         except ValueError:
             raise PatchApplyError(f"Path escape denied: {file_path}") from None
-        return str(rel_path), full_path
+        return rel_path.as_posix(), full_path
 
     def _extract_patches(self, ai_output: str) -> list[PendingPatch]:
         """Extract (file_path, content) pairs from AI output."""

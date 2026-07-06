@@ -50,8 +50,8 @@ class ExecutionRunner:
             )
         return ExecResult(
             success=proc.returncode == 0, command=" ".join(cmd),
-            stdout=stdout.decode() if stdout else "",
-            stderr=stderr.decode() if stderr else "",
+            stdout=stdout.decode(errors="replace") if stdout else "",
+            stderr=stderr.decode(errors="replace") if stderr else "",
             exit_code=proc.returncode or 0,
         )
 
@@ -63,10 +63,10 @@ class ExecutionRunner:
         )
 
     async def run_ruff(self) -> ExecResult:
-        return await self._run("ruff", "check", ".")
+        return await self._run(sys.executable, "-m", "ruff", "check", ".")
 
     async def run_mypy(self) -> ExecResult:
-        return await self._run("mypy", ".", "--ignore-missing-imports")
+        return await self._run(sys.executable, "-m", "mypy", ".", "--ignore-missing-imports")
 
     async def run_verification(self) -> ExecResult:
         """Run the workspace's real verification flow.
@@ -182,7 +182,7 @@ def _placeholder_test_files(workspace: Path) -> list[str]:
             continue
         normalized = [_normalize_assertion(arg) for arg in assertions]
         if normalized and all(arg == "true" for arg in normalized):
-            placeholders.append(str(test_file.relative_to(workspace)))
+            placeholders.append(test_file.relative_to(workspace).as_posix())
     return placeholders
 
 

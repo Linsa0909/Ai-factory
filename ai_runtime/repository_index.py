@@ -9,7 +9,7 @@ from __future__ import annotations
 import ast
 import re
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 _CPP_EXTS = (".h", ".hpp", ".hh", ".hxx", ".cpp", ".cc", ".cxx", ".c")
 _CMAKE_REF_RE = re.compile(
@@ -296,7 +296,7 @@ class RepositoryIndex:
             except SyntaxError:
                 continue
 
-            rel_path = str(py_file.relative_to(workspace))
+            rel_path = py_file.relative_to(workspace).as_posix()
             module = _infer_module(rel_path)
             self._extract_python_symbols(tree, rel_path, module)
 
@@ -362,7 +362,7 @@ class RepositoryIndex:
             except (OSError, UnicodeDecodeError):
                 continue
 
-            rel_path = str(ts_file.relative_to(workspace))
+            rel_path = ts_file.relative_to(workspace).as_posix()
             for pattern, kind in self._TS_PATTERNS:
                 for m in pattern.finditer(source):
                     name = m.group(1)
@@ -388,7 +388,7 @@ class RepositoryIndex:
             except (OSError, UnicodeDecodeError):
                 continue
 
-            rel_path = str(cpp_file.relative_to(workspace))
+            rel_path = cpp_file.relative_to(workspace).as_posix()
             module = _infer_module(rel_path)
             self._extract_cpp_symbols(source, rel_path, module)
 
@@ -459,7 +459,7 @@ class RepositoryIndex:
                 source = cmake_file.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
                 continue
-            rel_path = str(cmake_file.relative_to(workspace))
+            rel_path = cmake_file.relative_to(workspace).as_posix()
             for match in _CMAKE_REF_RE.finditer(source):
                 ref = match.group("path").strip()
                 if ref in seen:
@@ -492,10 +492,10 @@ class RepositoryIndex:
             return []
 
         # Determine the parent directory of the module
-        own_parts = Path(own[0].file).parts
+        own_parts = PurePosixPath(own[0].file).parts
         try:
             idx = own_parts.index(module)
-            parent = str(Path(*own_parts[:idx]))
+            parent = PurePosixPath(*own_parts[:idx]).as_posix()
         except (ValueError, IndexError):
             return []
 
@@ -710,10 +710,10 @@ def _render_tree(
 
     for i, entry in enumerate(entries):
         is_last = i == len(entries) - 1
-        connector = "\u2514\u2500\u2500 " if is_last else "\u251c\u2500\u2500 "
+        connector = "`-- " if is_last else "|-- "
         if entry.is_dir():
             lines.append(f"{prefix}{connector}{entry.name}/")
-            extension = "    " if is_last else "\u2502   "
+            extension = "    " if is_last else "|   "
             _render_tree(entry, root, lines, prefix + extension, max_depth - 1)
         elif entry.suffix in (".py", ".ts", ".tsx", ".js", ".css", *_CPP_EXTS):
             lines.append(f"{prefix}{connector}{entry.name}")
@@ -725,10 +725,10 @@ def _render_selected_tree(
     """Render selected top-level project entries."""
     for i, entry in enumerate(entries):
         is_last = i == len(entries) - 1
-        connector = "└── " if is_last else "├── "
+        connector = "`-- " if is_last else "|-- "
         if entry.is_dir():
             lines.append(f"{connector}{entry.name}/")
-            extension = "    " if is_last else "│   "
+            extension = "    " if is_last else "|   "
             _render_tree(entry, root, lines, prefix=extension, max_depth=max_depth)
         else:
             lines.append(f"{connector}{entry.name}")

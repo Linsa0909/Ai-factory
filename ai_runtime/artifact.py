@@ -141,7 +141,10 @@ class TestArtifact:
             return artifact
 
         workspace = td.parent if td.name in {"tests", "__tests__"} else td
-        return cls.from_workspace_files(workspace, [str(p.relative_to(workspace)) for p in _iter_test_files(td)])
+        return cls.from_workspace_files(
+            workspace,
+            [p.relative_to(workspace).as_posix() for p in _iter_test_files(td)],
+        )
 
     @classmethod
     def from_workspace_files(
@@ -167,7 +170,7 @@ class TestArtifact:
         )
 
         seen_contracts: set[tuple[str, str]] = set()
-        for rel in sorted(dict.fromkeys(relative_paths)):
+        for rel in sorted(dict.fromkeys(_to_posix_path(path) for path in relative_paths)):
             if not _looks_like_test_file(rel):
                 continue
             test_file = root / rel
@@ -207,7 +210,7 @@ def _iter_test_files(root: Path) -> list[Path]:
 
 
 def _looks_like_test_file(path: str) -> bool:
-    normalized = path.replace("\\", "/")
+    normalized = _to_posix_path(path)
     name = Path(normalized).name
     return (
         "/tests/" in f"/{normalized}"
@@ -236,5 +239,9 @@ def _extract_fenced_files(agent_output: str) -> dict[str, str]:
     files: dict[str, str] = {}
     pattern = re.compile(r"```[A-Za-z0-9_+.#-]+:([^\s\n]+)\s*\n(.*?)```", re.DOTALL)
     for m in pattern.finditer(agent_output):
-        files[m.group(1).strip()] = m.group(2).strip()
+        files[_to_posix_path(m.group(1).strip())] = m.group(2).strip()
     return files
+
+
+def _to_posix_path(path: str) -> str:
+    return path.replace("\\", "/")

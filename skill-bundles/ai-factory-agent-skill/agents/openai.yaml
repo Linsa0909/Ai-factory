@@ -1,0 +1,6 @@
+interface:
+  display_name: "Ai-factory Agent Skill"
+  short_description: "Portable agent development pipeline"
+  default_prompt: "Use $ai-factory-agent-skill to run a staged feature workflow with tests, implementation, and verification."
+policy:
+  allow_implicit_invocation: true

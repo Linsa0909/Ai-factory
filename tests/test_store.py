@@ -15,6 +15,30 @@ def test_save_and_load_graph():
         assert {t.id for t in loaded} == {"T1", "T2"}
 
 
+def test_store_persists_unicode_as_utf8():
+    with tempfile.TemporaryDirectory() as d:
+        store = RuntimeStore(d)
+        task = Task(id="T-中文", type="requirement", module="支付")
+        task.outputs.append("需求：支持中文输出")
+        store.save_graph([task])
+        store.save_telemetry({"task_id": "T-中文", "message": "执行成功"})
+        store.save_trace("T-中文", [{"event": "完成", "detail": "无乱码"}])
+
+        loaded = store.load_graph()
+        assert loaded[0].id == "T-中文"
+        assert loaded[0].module == "支付"
+        assert loaded[0].outputs == ["需求：支持中文输出"]
+
+        raw_graph = store.graph_path.read_bytes()
+        assert "需求：支持中文输出".encode("utf-8") in raw_graph
+
+        telemetry_file = next((Path(d) / ".ai-factory" / "telemetry").glob("*.jsonl"))
+        assert json.loads(telemetry_file.read_text(encoding="utf-8"))["message"] == "执行成功"
+
+        trace_file = Path(d) / ".ai-factory" / "traces" / "trace-T-中文.json"
+        assert json.loads(trace_file.read_text(encoding="utf-8"))["timeline"][0]["detail"] == "无乱码"
+
+
 def test_load_graph_returns_empty_when_no_file():
     with tempfile.TemporaryDirectory() as d:
         store = RuntimeStore(d)
