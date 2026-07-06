@@ -301,7 +301,25 @@ rt = AIRuntime(
 )
 ```
 
-host 模式下，`requirement/design/read-code/testgen/dev/review` 等 agent 任务都会路由给注入的 `host_handler`。Python runtime 本身不会假装能直接调用“当前 Codex/Reasonix 大脑”；它只提供 `AgentRequest` 边界。宿主 skill 负责把这个请求交给当前 AI agent，再把输出交还 runtime。
+host 模式下，下列 agent 任务都会路由给注入的 `host_handler`：
+
+```text
+requirement
+design
+read-code
+testgen
+dev
+docs
+review
+ui-design
+component-test
+page-dev
+e2e-test
+```
+
+`verify` 仍然是 local task，不经过 host agent；它继续由 `ExecutionRunner` 跑本地验证命令。
+
+Python runtime 本身不会假装能直接调用“当前 Codex/Reasonix 大脑”；它只提供 `AgentRequest` 边界。宿主 skill 负责把这个请求交给当前 AI agent，再把输出交还 runtime。`AgentRequest.metadata` 会带上 `task_id`、`module`、`allowed_patterns`、`code_producing`、`attempt` 和 `retry_count`，方便宿主 skill 做 UI 展示、权限确认、日志追踪和工具调用约束。
 
 无论 provider 是 host、Claude CLI 还是 DeepSeek，下面这些工程闭环保持不变：
 

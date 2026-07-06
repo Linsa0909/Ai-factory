@@ -1,4 +1,5 @@
 import tempfile
+import shutil
 from pathlib import Path
 from ai_runtime.patch_engine import PatchEngine, PatchApplyError
 
@@ -39,6 +40,57 @@ def test_rollback_on_path_escape():
             pass
         # valid.py should NOT exist (rolled back)
         assert not (Path(d) / "backend/app/valid.py").exists()
+
+
+def test_rejects_parent_directory_path_escape_to_adjacent_prefix():
+    with tempfile.TemporaryDirectory() as d:
+        workspace = Path(d)
+        sibling = workspace.with_name(workspace.name + "-evil")
+        sibling.mkdir()
+        try:
+            engine = PatchEngine(workspace)
+            ai_output = f"```python:../{sibling.name}/escape.py\nx = 1\n```"
+
+            try:
+                engine.extract_and_apply(ai_output)
+                assert False, "should have raised"
+            except PatchApplyError as exc:
+                assert "Path escape denied" in str(exc)
+
+            assert not (sibling / "escape.py").exists()
+        finally:
+            shutil.rmtree(sibling, ignore_errors=True)
+
+
+def test_rejects_symlink_path_escape():
+    with tempfile.TemporaryDirectory() as d:
+        workspace = Path(d)
+        outside = workspace.with_name(workspace.name + "-outside")
+        outside.mkdir()
+        try:
+            (workspace / "linked").symlink_to(outside, target_is_directory=True)
+            engine = PatchEngine(workspace)
+            ai_output = "```python:linked/escape.py\nx = 1\n```"
+
+            try:
+                engine.extract_and_apply(ai_output)
+                assert False, "should have raised"
+            except PatchApplyError as exc:
+                assert "Path escape denied" in str(exc)
+
+            assert not (outside / "escape.py").exists()
+        finally:
+            shutil.rmtree(outside, ignore_errors=True)
+
+
+def test_preserves_file_content_edges_inside_fenced_block():
+    with tempfile.TemporaryDirectory() as d:
+        engine = PatchEngine(d)
+        ai_output = "```yaml:config.yaml\n  key: value\n\n```"
+
+        engine.extract_and_apply(ai_output)
+
+        assert (Path(d) / "config.yaml").read_text() == "  key: value\n"
 
 
 def test_no_patches_raises():

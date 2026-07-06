@@ -52,7 +52,7 @@ class AgentRequest:
     workspace: str
     role: str = ""
     expected_output: str = ""
-    metadata: dict[str, str] = field(default_factory=dict)
+    metadata: dict[str, object] = field(default_factory=dict)
 
 
 class AgentProvider(Protocol):
@@ -88,9 +88,30 @@ class HostAgentProvider:
                 model="host",
             )
 
-        result = self.handler(request)
-        if inspect.isawaitable(result):
-            result = await result
+        try:
+            result = self.handler(request)
+            if inspect.isawaitable(result):
+                result = await result
+        except Exception as exc:
+            return AgentResult(
+                success=False,
+                output=f"Host agent handler failed: {exc}",
+                files_changed=[],
+                tokens_used=0,
+                model="host",
+            )
+
+        if not isinstance(result, AgentResult):
+            return AgentResult(
+                success=False,
+                output=(
+                    "Host agent handler returned invalid result: "
+                    f"{type(result).__name__}"
+                ),
+                files_changed=[],
+                tokens_used=0,
+                model="host",
+            )
         return result
 
 
@@ -169,7 +190,15 @@ class AgentAdapter:
         """Return the provider name for a given task type."""
         return self._routing.get(task_type, self._default_provider)
 
-    async def run(self, task_type: str, prompt: str, context: str, workspace: str) -> AgentResult:
+    async def run(
+        self,
+        task_type: str,
+        prompt: str,
+        context: str,
+        workspace: str,
+        metadata: Mapping[str, object] | None = None,
+        expected_output: str = "",
+    ) -> AgentResult:
         """Dispatch to the configured provider and return a normalized result."""
         provider_name = self.route(task_type)
         if provider_name == "claude":
@@ -193,6 +222,8 @@ class AgentAdapter:
             context=context,
             workspace=workspace,
             role=provider_name,
+            expected_output=expected_output,
+            metadata=dict(metadata or {}),
         ))
 
     def resolve_deepseek_settings(self, task_type: str, context: str) -> DeepSeekSettings:

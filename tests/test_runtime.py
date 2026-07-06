@@ -447,6 +447,37 @@ async def test_runtime_accepts_host_agent_adapter_for_codegen():
         assert "def get_user" in generated.read_text()
 
 
+async def test_runtime_passes_task_metadata_to_host_agent():
+    with tempfile.TemporaryDirectory() as d:
+        _init_git_repo(d)
+        seen: list[AgentRequest] = []
+
+        async def host_handler(request: AgentRequest) -> AgentResult:
+            seen.append(request)
+            return AgentResult(
+                success=True,
+                output="```python:backend/app/user/service.py\ndef get_user():\n    return {'id': 1}\n```",
+                files_changed=[],
+                tokens_used=0,
+                model="host",
+            )
+
+        rt = AIRuntime(d, agent_adapter=AgentAdapter.host_mode(host_handler=host_handler))
+
+        result = await rt._execute_task(
+            Task(id="DEV-USER", type="dev", module="user", retry_count=2)
+        )
+
+        assert result.success is True
+        metadata = seen[0].metadata
+        assert metadata["task_id"] == "DEV-USER"
+        assert metadata["module"] == "user"
+        assert metadata["code_producing"] is True
+        assert metadata["retry_count"] == 2
+        assert "backend/app/user/*" in metadata["allowed_patterns"]
+        assert seen[0].expected_output == "file-patch"
+
+
 async def test_code_generation_task_fails_when_no_patch_blocks_are_returned():
     with tempfile.TemporaryDirectory() as d:
         _init_git_repo(d)

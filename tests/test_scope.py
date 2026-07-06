@@ -21,6 +21,16 @@ def test_forbidden_file_violated():
     assert any("forbidden" in v for v in violations)
 
 
+def test_forbidden_takes_priority_over_allowed_check():
+    ok, violations = validate_patch_scope(
+        changed_files=["backend/app/core/db.py"],
+        allowed_patterns=["backend/app/todo/*.py"],
+        forbidden_patterns=["backend/app/core/*"],
+    )
+    assert ok is False
+    assert violations == ["backend/app/core/db.py (matches forbidden: backend/app/core/*)"]
+
+
 def test_out_of_scope_file_violated():
     ok, violations = validate_patch_scope(
         changed_files=["backend/app/auth/service.py"],

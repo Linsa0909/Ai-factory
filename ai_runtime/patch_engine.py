@@ -67,16 +67,7 @@ class PatchEngine:
             for patch in patches:
                 file_path = patch.path
                 content = patch.content
-                # Security: reject absolute paths (path escape attempt)
-                if file_path.startswith("/"):
-                    raise PatchApplyError(f"Path escape denied: {file_path}")
-
-                rel_path = file_path.lstrip("/")
-                full_path = (self.workspace / rel_path).resolve()
-
-                # Security: ensure path is within workspace
-                if not str(full_path).startswith(str(self.workspace)):
-                    raise PatchApplyError(f"Path escape denied: {file_path}")
+                rel_path, full_path = self._safe_patch_target(file_path)
 
                 # Snapshot original content
                 if full_path.exists():
@@ -121,6 +112,18 @@ class PatchEngine:
         """Parse AI output and return candidate file patches without writing."""
         return self._extract_patches(ai_output)
 
+    def _safe_patch_target(self, file_path: str) -> tuple[str, Path]:
+        """Return normalized workspace-relative path and absolute target."""
+        if file_path.startswith("/"):
+            raise PatchApplyError(f"Path escape denied: {file_path}")
+
+        full_path = (self.workspace / file_path).resolve()
+        try:
+            rel_path = full_path.relative_to(self.workspace)
+        except ValueError:
+            raise PatchApplyError(f"Path escape denied: {file_path}") from None
+        return str(rel_path), full_path
+
     def _extract_patches(self, ai_output: str) -> list[PendingPatch]:
         """Extract (file_path, content) pairs from AI output."""
         patches: list[PendingPatch] = []
@@ -132,7 +135,7 @@ class PatchEngine:
         )
         for m in pattern_a.finditer(ai_output):
             file_path = m.group(1).strip()
-            content = m.group(2).strip()
+            content = _clean_fenced_content(m.group(2))
             if content and _is_supported_patch_path(file_path):
                 patches.append(PendingPatch(file_path, content))
 
@@ -143,7 +146,7 @@ class PatchEngine:
         )
         for m in pattern_b.finditer(ai_output):
             file_path = m.group(1).strip()
-            content = m.group(2).strip()
+            content = _clean_fenced_content(m.group(2))
             if content and _is_supported_patch_path(file_path):
                 patches.append(PendingPatch(file_path, content))
 
@@ -155,7 +158,7 @@ class PatchEngine:
         )
         for m in pattern_c.finditer(ai_output):
             file_path = m.group(1).strip()
-            content = m.group(2).strip()
+            content = _clean_fenced_content(m.group(2))
             if content and _is_supported_patch_path(file_path):
                 patches.append(PendingPatch(file_path, content))
 
@@ -170,3 +173,7 @@ def _is_supported_patch_path(file_path: str) -> bool:
         or name in _SPECIAL_PATCH_FILES
         or any(path.endswith(ext) for ext in _CODE_EXTS)
     )
+
+
+def _clean_fenced_content(content: str) -> str:
+    return content.removeprefix("\n").removesuffix("\n")

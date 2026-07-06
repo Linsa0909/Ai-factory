@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,10 +27,19 @@ class ExecutionRunner:
 
     async def _run(self, *args: str, timeout: int = 120) -> ExecResult:
         cmd = list(args)
-        proc = await asyncio.create_subprocess_exec(
-            *cmd, cwd=self.workspace,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, cwd=self.workspace,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+        except FileNotFoundError:
+            return ExecResult(
+                success=False,
+                command=" ".join(cmd),
+                stdout="",
+                stderr=f"tool not found: {cmd[0]}",
+                exit_code=127,
+            )
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         except asyncio.TimeoutError:
@@ -47,7 +57,7 @@ class ExecutionRunner:
 
     async def run_pytest(self) -> ExecResult:
         return await self._run(
-            "python", "-m", "pytest", "tests/",
+            sys.executable, "-m", "pytest", "tests/",
             "--ignore=tests/test_executor.py",
             "-v", "--tb=short",
         )

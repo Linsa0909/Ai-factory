@@ -17,22 +17,30 @@ def validate_patch_scope(
     Forbidden patterns take priority over allowed patterns.
     """
     violations: list[str] = []
-    w = Path(workspace)
+    w = Path(workspace).resolve() if workspace else None
 
     for f in changed_files:
-        rel = str(Path(f).relative_to(w)) if w and Path(f).is_relative_to(w) else f
+        path = Path(f)
+        if w and path.is_absolute():
+            try:
+                rel = str(path.resolve().relative_to(w))
+            except ValueError:
+                rel = f
+        else:
+            rel = f
 
-        # Check forbidden first (takes priority)
+        forbidden_hit = False
         if forbidden_patterns:
             for fb in forbidden_patterns:
                 if fnmatch(rel, fb):
                     violations.append(f"{rel} (matches forbidden: {fb})")
+                    forbidden_hit = True
                     break
+        if forbidden_hit:
+            continue
 
-        # Check allowed (only if not already flagged as forbidden)
-        if not violations or violations[-1] != f"{rel} (matches forbidden: {fb})":
-            matched = any(fnmatch(rel, pat) for pat in allowed_patterns)
-            if not matched:
-                violations.append(f"{rel} (not in allowed scope)")
+        matched = any(fnmatch(rel, pat) for pat in allowed_patterns)
+        if not matched:
+            violations.append(f"{rel} (not in allowed scope)")
 
     return len(violations) == 0, violations

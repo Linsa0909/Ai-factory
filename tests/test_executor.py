@@ -1,4 +1,5 @@
 import tempfile
+import sys
 from pathlib import Path
 
 from ai_runtime.executor import ExecutionRunner, ExecResult
@@ -101,6 +102,33 @@ TEST(LibTest, ReturnsAnswer) {
         assert build[2] == configure[4]
         assert test[:2] == ["ctest", "--test-dir"]
         assert test[2] == configure[4]
+
+
+async def test_run_pytest_uses_current_python_interpreter():
+    commands: list[list[str]] = []
+
+    class RecordingRunner(ExecutionRunner):
+        async def _run(self, *args: str, timeout: int = 120) -> ExecResult:
+            commands.append(list(args))
+            return ExecResult(success=True, command=" ".join(args), stdout="", stderr="", exit_code=0)
+
+    runner = RecordingRunner("/tmp")
+
+    result = await runner.run_pytest()
+
+    assert result.success is True
+    assert commands[0][:3] == [sys.executable, "-m", "pytest"]
+
+
+async def test_run_returns_exec_result_when_tool_is_missing():
+    runner = ExecutionRunner("/tmp")
+
+    result = await runner._run("agentdevos-tool-that-does-not-exist")
+
+    assert result.success is False
+    assert result.command == "agentdevos-tool-that-does-not-exist"
+    assert result.exit_code == 127
+    assert "tool not found" in result.stderr
 
 
 async def test_run_pytest_executes():

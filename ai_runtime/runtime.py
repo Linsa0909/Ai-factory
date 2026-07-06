@@ -1,5 +1,6 @@
 """AIRuntime: Facade that wires all components. NO business logic."""
 
+import inspect
 import re
 from pathlib import Path
 
@@ -283,7 +284,7 @@ class AIRuntime:
             read_code_report=read_code_report,
         )
         prompt = PROMPTS.get(task.type, PROMPTS["dev"])
-        agent_result = await self.adapter.run(task.type, prompt, context, str(self.workspace))
+        agent_result = await self._run_agent(task, prompt, context)
 
         if agent_result.success and task.type in CODE_PRODUCING_TASKS:
             agent_result = self._apply_agent_patches(task, agent_result)
@@ -359,6 +360,66 @@ class AIRuntime:
                 tokens_used=result.tokens_used,
                 model=result.model,
             )
+
+    async def _run_agent(self, task: Task, prompt: str, context: str) -> AgentResult:
+        metadata = self._agent_metadata_for_task(task)
+        expected_output = _expected_output_for_task(task.type)
+        accepts_metadata = False
+        accepts_expected_output = False
+        try:
+            signature = inspect.signature(self.adapter.run)
+            parameters = signature.parameters.values()
+            accepts_kwargs = any(
+                parameter.kind == inspect.Parameter.VAR_KEYWORD
+                for parameter in parameters
+            )
+            allowed = set(signature.parameters)
+            accepts_metadata = accepts_kwargs or "metadata" in allowed
+            accepts_expected_output = accepts_kwargs or "expected_output" in allowed
+        except (TypeError, ValueError):
+            pass
+
+        try:
+            if accepts_metadata and accepts_expected_output:
+                return await self.adapter.run(
+                    task.type,
+                    prompt,
+                    context,
+                    str(self.workspace),
+                    metadata=metadata,
+                    expected_output=expected_output,
+                )
+            if accepts_metadata:
+                return await self.adapter.run(
+                    task.type,
+                    prompt,
+                    context,
+                    str(self.workspace),
+                    metadata=metadata,
+                )
+            if accepts_expected_output:
+                return await self.adapter.run(
+                    task.type,
+                    prompt,
+                    context,
+                    str(self.workspace),
+                    expected_output=expected_output,
+                )
+        except TypeError as exc:
+            if "unexpected keyword argument" not in str(exc):
+                raise
+
+        return await self.adapter.run(task.type, prompt, context, str(self.workspace))
+
+    def _agent_metadata_for_task(self, task: Task) -> dict[str, object]:
+        return {
+            "task_id": task.id,
+            "module": task.module,
+            "allowed_patterns": _allowed_patterns_for_task(task.type, task.module),
+            "code_producing": task.type in CODE_PRODUCING_TASKS,
+            "attempt": task.retry_count + 1,
+            "retry_count": task.retry_count,
+        }
 
     async def _handle_failure(self, task: Task, result: AgentResult) -> None:
         self.scheduler.mark_failed(task, result.output[:500])
@@ -518,6 +579,10 @@ def _truncate_words(text: str, max_words: int) -> str:
     if len(words) <= max_words:
         return text
     return " ".join(words[:max_words]) + "\n\n[...truncated]"
+
+
+def _expected_output_for_task(task_type: str) -> str:
+    return "file-patch" if task_type in CODE_PRODUCING_TASKS else "markdown"
 
 
 def _allowed_patterns_for_task(task_type: str, module: str = "") -> list[str]:

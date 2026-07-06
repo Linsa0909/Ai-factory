@@ -67,6 +67,65 @@ async def test_host_provider_without_handler_returns_clear_error():
     assert "requires an injected handler" in result.output
 
 
+async def test_host_provider_accepts_sync_handler():
+    def handler(request: AgentRequest) -> AgentResult:
+        return AgentResult(
+            success=True,
+            output=f"sync {request.task_type}",
+            files_changed=[],
+            tokens_used=0,
+            model="host",
+        )
+
+    provider = HostAgentProvider(handler)
+
+    result = await provider.run(AgentRequest(
+        task_type="review",
+        prompt="prompt",
+        context="context",
+        workspace="/tmp/project",
+    ))
+
+    assert result.success is True
+    assert result.output == "sync review"
+
+
+async def test_host_provider_converts_handler_exception_to_agent_result():
+    def handler(request: AgentRequest) -> AgentResult:
+        raise RuntimeError("host crashed")
+
+    provider = HostAgentProvider(handler)
+
+    result = await provider.run(AgentRequest(
+        task_type="design",
+        prompt="prompt",
+        context="context",
+        workspace="/tmp/project",
+    ))
+
+    assert result.success is False
+    assert result.model == "host"
+    assert "host crashed" in result.output
+
+
+async def test_host_provider_rejects_non_agent_result_return():
+    def handler(request: AgentRequest) -> str:
+        return "not an AgentResult"
+
+    provider = HostAgentProvider(handler)  # type: ignore[arg-type]
+
+    result = await provider.run(AgentRequest(
+        task_type="design",
+        prompt="prompt",
+        context="context",
+        workspace="/tmp/project",
+    ))
+
+    assert result.success is False
+    assert result.model == "host"
+    assert "invalid result" in result.output
+
+
 async def test_host_mode_routes_all_agent_tasks_to_host_without_deepseek_key(monkeypatch):
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
 
